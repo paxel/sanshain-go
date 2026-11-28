@@ -5,13 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
-## [2.6.1]
+## [2.7.0]
 
-### Added
-- The release on GitHub carries the binaries with a CycloneDX SBOM of the source, a build provenance attestation and its Sigstore bundle; `gh attestation verify <file> -R paxel/sanshain-go` checks a download ([sango-1005](https://github.com/paxel/sanshain-go/issues/18)). The command behaves as in 2.6.0.
-
-### Changed
-- `go.mod` names the toolchain `go1.27.4`, and the released binaries are built with it. `go install github.com/paxel/sanshain-go/v2/cmd/sanshain-go@latest` is not affected: it reads the `go` line, which still asks for Go 1.26.0 or newer. A build inside a clone of the repository with an older Go downloads Go 1.27.4 first, unless `GOTOOLCHAIN=local` is set ([sango-1000](https://github.com/paxel/sanshain-go/issues/13)).
+### Internal
+- go.yaml.in/yaml v3.0.6 → v4.0.0, on its classic API ([sango-1009](https://github.com/paxel/sanshain-go/issues/23)).
+- Workflow actions: paxel/gates v1.2.0 → v1.4.1, actions/setup-go v7.0.0 → v7.1.0, ossf/scorecard-action v2.5.0 → v2.6.0, github/codeql-action v4.39.3 → v4.39.5 ([sango-1009](https://github.com/paxel/sanshain-go/issues/23)).
 
 ---
 

@@ -1,4 +1,4 @@
-# Release on tag: `git tag v2.6.1 && git push origin v2.6.1` produces everything.
+# Release on tag: `git tag v2.7.0 && git push origin v2.7.0` produces everything.
 #
 #   gate        - paxel/gates release-gate.yml: no open alert or SonarQube Cloud finding that
 #                 is not accepted, no known vulnerability, no licence outside the allowlist,
@@ -35,7 +35,7 @@ jobs:
 
   gate:
     needs: version
-    uses: paxel/gates/.github/workflows/release-gate.yml@02a81ad45b815cbed94f9bb6841424a624e8155f # v1.2.0
+    uses: paxel/gates/.github/workflows/release-gate.yml@dbf6f6086174ef97fe465d3ffee31bf3985f5b81 # v1.4.1
     permissions:
       contents: read
       security-events: read
@@ -53,7 +53,7 @@ jobs:
         with:
           persist-credentials: false
       # The Go release the toolchain line of go.mod pins, the one CI tested with.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Build the binaries
@@ -72,7 +72,7 @@ jobs:
 
   provenance:
     needs: build
-    uses: paxel/gates/.github/workflows/provenance.yml@02a81ad45b815cbed94f9bb6841424a624e8155f # v1.2.0
+    uses: paxel/gates/.github/workflows/provenance.yml@dbf6f6086174ef97fe465d3ffee31bf3985f5b81 # v1.4.1
     permissions:
       contents: read
       id-token: write
