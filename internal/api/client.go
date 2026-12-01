@@ -174,6 +174,8 @@ type RequireBundlePayload struct {
 	// The system annotations of the requiring Consumer; a version one is
 	// never sent here. Omitted when none.
 	Annotations []Annotation `json:"annotations,omitempty"`
+	// The client's RequiresHash, filled by the client; omitted when none.
+	RequiresHash string `json:"requires_hash,omitempty"`
 }
 
 // Stream names which dependency graph a build's calls belong to: trunk, one
@@ -254,6 +256,14 @@ type SanshainClient struct {
 	// annotationsRefused is set once the service refused annotations: later
 	// calls send none.
 	annotationsRefused bool
+
+	// RequiresHash is the hash of sanshain.yaml's requires section that every
+	// require sends (Sanshain Service 2.18.0); none when empty.
+	RequiresHash string
+
+	// requiresHashRefused is set once the service refused the hash: later
+	// requires send none.
+	requiresHashRefused bool
 }
 
 // TakeWarnings returns the Sanshain-Warning header lines received since the
@@ -306,10 +316,10 @@ func (c *SanshainClient) Provide(payload ProvidePayload, compression bool) (*Pro
 
 // provideDropping posts a provide payload (a pointer to it, with pointers to
 // its origin and annotations). An older service refuses a field it does not
-// know by name, one field per answer: annotations before 2.13.0, the origin
-// before 2.9.0. The provide must not fail for a fact the service cannot store,
-// so each refusal drops that field and repeats it; a 2.8 service refuses both,
-// in either order.
+// know by name, one field per answer: the git branches before 2.18.0,
+// annotations before 2.13.0, the origin before 2.9.0. The provide must not
+// fail for a fact the service cannot store, so each refusal drops that field
+// and repeats it; a 2.8 service refuses all of them, in any order.
 func (c *SanshainClient) provideDropping(path string, payload any, origin *Origin, annotations *[]Annotation, compression bool) (*ProvideResponse, error) {
 	*annotations = c.annotationsToSend(*annotations, true)
 	for {
@@ -318,6 +328,9 @@ func (c *SanshainClient) provideDropping(path string, payload any, origin *Origi
 		case errors.Is(err, errAnnotationsRefused) && len(*annotations) > 0:
 			c.refuseAnnotations()
 			*annotations = nil
+		case errors.Is(err, errGitBranchRefused) && origin.hasGitBranch():
+			fmt.Fprintln(os.Stderr, "⚠ "+GitBranchDroppedWarning)
+			origin.GitBranch, origin.GitTargetBranch = "", ""
 		case errors.Is(err, errOriginRefused) && !origin.IsZero():
 			warnOriginDropped()
 			*origin = Origin{}
@@ -335,6 +348,48 @@ var errAnnotationsRefused = errors.New("the service does not take annotations")
 // predates the origin (before 2.9.0). The provide itself must not fail for a
 // fact the service cannot store, so the caller repeats it without the origin.
 var errOriginRefused = errors.New("the service does not take the build's origin")
+
+// errGitBranchRefused is a 422 naming git_branch or git_target_branch as
+// unknown: the service predates them (before 2.18.0). The provide is repeated
+// with the rest of the origin.
+var errGitBranchRefused = errors.New("the service does not take the git branch")
+
+// GitBranchDroppedWarning is printed when the service refuses the git
+// branches of the origin.
+const GitBranchDroppedWarning = "Sanshain Service before 2.18.0 does not take the git branch; providing without it"
+
+// gitBranchFieldRefused reports whether a 422 body names a git branch field as
+// unknown.
+func gitBranchFieldRefused(body string) bool {
+	return strings.Contains(body, "unknown field `git_branch`") || strings.Contains(body, "unknown field `git_target_branch`")
+}
+
+// RequiresHashDroppedWarning is printed once when the service refuses the
+// require-set hash.
+const RequiresHashDroppedWarning = "Sanshain Service before 2.18.0 does not take the require-set hash; requiring without it"
+
+// requiresHashToSend is the hash a require sends: none once the service
+// refused it.
+func (c *SanshainClient) requiresHashToSend() string {
+	if c.requiresHashRefused {
+		return ""
+	}
+	return c.RequiresHash
+}
+
+// refusedRequiresHash reports whether a failed require that sent the hash was
+// an older service refusing it by name with the given status. From then on
+// this client sends none, and the first refusal prints a warning.
+func (c *SanshainClient) refusedRequiresHash(sent string, status, refusedStatus int, body string) bool {
+	if sent == "" || status != refusedStatus || !strings.Contains(body, "unknown field `requires_hash`") {
+		return false
+	}
+	if !c.requiresHashRefused {
+		c.requiresHashRefused = true
+		fmt.Fprintln(os.Stderr, "⚠ "+RequiresHashDroppedWarning)
+	}
+	return true
+}
 
 // originFieldRefused reports whether a 422 body names an origin field as unknown.
 func originFieldRefused(body string) bool {
@@ -588,6 +643,9 @@ func (c *SanshainClient) postProvide(path string, payload any, compression bool)
 	if resp.StatusCode == http.StatusUnprocessableEntity && annotationsFieldRefused(respBody) {
 		return nil, errAnnotationsRefused
 	}
+	if resp.StatusCode == http.StatusUnprocessableEntity && gitBranchFieldRefused(respBody) {
+		return nil, errGitBranchRefused
+	}
 	if resp.StatusCode == http.StatusUnprocessableEntity && originFieldRefused(respBody) {
 		return nil, errOriginRefused
 	}
@@ -684,9 +742,11 @@ func (c *SanshainClient) Require(consumerName, producerName, version, path, meth
 
 // RequireWithEtag requires one endpoint. A non-empty format ("openapi")
 // asks for the endpoint in that document format. The system ones of
-// annotations travel as the annotations query parameter, a JSON array.
+// annotations travel as the annotations query parameter, a JSON array, and
+// the client's RequiresHash as requires_hash.
 func (c *SanshainClient) RequireWithEtag(consumerName, producerName, version, reqPath, method string, dryRun bool, apiType string, etag string, stream Stream, format string, annotations []Annotation) (*RequireResult, error) {
 	annotations = c.annotationsToSend(annotations, false)
+	requiresHash := c.requiresHashToSend()
 	endpoint := "/require"
 	switch apiType {
 	case "asyncapi":
@@ -726,6 +786,9 @@ func (c *SanshainClient) RequireWithEtag(consumerName, producerName, version, re
 		}
 		q.Set("annotations", string(encoded))
 	}
+	if requiresHash != "" {
+		q.Set("requires_hash", requiresHash)
+	}
 	u.RawQuery = q.Encode()
 
 	req, err := http.NewRequest("GET", u.String(), nil)
@@ -761,6 +824,10 @@ func (c *SanshainClient) RequireWithEtag(consumerName, producerName, version, re
 		if c.refusedAnnotations(annotations, resp.StatusCode, http.StatusBadRequest, body) {
 			return c.RequireWithEtag(consumerName, producerName, version, reqPath, method, dryRun, apiType, etag, stream, format, nil)
 		}
+		// A service before 2.18.0 refuses requires_hash the same way.
+		if c.refusedRequiresHash(requiresHash, resp.StatusCode, http.StatusBadRequest, body) {
+			return c.RequireWithEtag(consumerName, producerName, version, reqPath, method, dryRun, apiType, etag, stream, format, annotations)
+		}
 		if err := c.formatRejected(format, resp, body); err != nil {
 			return nil, err
 		}
@@ -790,6 +857,7 @@ func (c *SanshainClient) RequireBundle(payload RequireBundlePayload, compression
 func (c *SanshainClient) RequireBundleWithEtag(payload RequireBundlePayload, compression bool, etag string) (*RequireResult, error) {
 	payload.APIType = cmp.Or(payload.APIType, "openapi")
 	payload.Annotations = c.annotationsToSend(payload.Annotations, false)
+	payload.RequiresHash = c.requiresHashToSend()
 	headers := make(http.Header)
 	if etag != "" {
 		headers.Set("If-None-Match", etag)
@@ -817,6 +885,9 @@ func (c *SanshainClient) RequireBundleWithEtag(payload RequireBundlePayload, com
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if c.refusedAnnotations(payload.Annotations, resp.StatusCode, http.StatusUnprocessableEntity, respBody) {
 			payload.Annotations = nil
+			return c.RequireBundleWithEtag(payload, compression, etag)
+		}
+		if c.refusedRequiresHash(payload.RequiresHash, resp.StatusCode, http.StatusUnprocessableEntity, respBody) {
 			return c.RequireBundleWithEtag(payload, compression, etag)
 		}
 		if err := c.formatRejected(payload.Format, resp, respBody); err != nil {

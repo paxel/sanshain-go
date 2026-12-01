@@ -607,3 +607,115 @@ func TestLoadConfig_UnknownAPIType(t *testing.T) {
 		}
 	}
 }
+
+func hashOf(requires ...RequireConfig) string {
+	return (&SanshainConfig{Requires: requires}).RequiresHash()
+}
+
+// The test vector all five clients share.
+func TestRequiresHash_Vector(t *testing.T) {
+	got := hashOf(
+		RequireConfig{ServiceName: "orders", Version: "2.5.0", Endpoints: []EndpointConfig{{Method: "GET", Path: "/orders"}}},
+		RequireConfig{ServiceName: "billing", Version: "1.0.0", Endpoints: []EndpointConfig{{Method: "POST", Path: "/invoices"}}},
+	)
+	if got != "9ec074b7c58fcb5bf4dae1e12d285a617adf3310785b31d33ac4e0820afa35ca" {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestRequiresHash_Invariants(t *testing.T) {
+	orders := RequireConfig{ServiceName: "orders", Version: "2.5.0", OutputDirectory: "a", Endpoints: []EndpointConfig{{Method: "GET", Path: "/orders"}, {Method: "GET", Path: "/x"}}}
+	base := hashOf(orders)
+	if len(base) != 64 || strings.ToLower(base) != base {
+		t.Fatalf("want 64 lower-case hex digits, got %q", base)
+	}
+
+	same := map[string]RequireConfig{
+		"endpoint order":    {ServiceName: "orders", Version: "2.5.0", Endpoints: []EndpointConfig{{Method: "GET", Path: "/x"}, {Method: "GET", Path: "/orders"}}},
+		"method case":       {ServiceName: "orders", Version: "2.5.0", Endpoints: []EndpointConfig{{Method: "get", Path: "/orders"}, {Method: "Get", Path: "/x"}}},
+		"apiType openapi":   {ServiceName: "orders", APIType: "OpenAPI", Version: "2.5.0", Endpoints: orders.Endpoints},
+		"outputDirectory":   {ServiceName: "orders", Version: "2.5.0", OutputDirectory: "b", Endpoints: orders.Endpoints},
+		"repeated endpoint": {ServiceName: "orders", Version: "2.5.0", Endpoints: append([]EndpointConfig{{Method: "GET", Path: "/x"}}, orders.Endpoints...)},
+	}
+	for name, req := range same {
+		if got := hashOf(req); got != base {
+			t.Errorf("%s must not change the hash", name)
+		}
+	}
+	split := []RequireConfig{
+		{ServiceName: "orders", Version: "2.5.0", Endpoints: orders.Endpoints[1:]},
+		{ServiceName: "orders", Version: "2.5.0", Endpoints: orders.Endpoints[:1]},
+	}
+	if hashOf(split...) != base {
+		t.Error("the entries an endpoint stands in must not change the hash")
+	}
+
+	differ := map[string]RequireConfig{
+		"version as written": {ServiceName: "orders", Version: "v2.5.0", Endpoints: orders.Endpoints},
+		"path":               {ServiceName: "orders", Version: "2.5.0", Endpoints: []EndpointConfig{{Method: "GET", Path: "/Orders"}, {Method: "GET", Path: "/x"}}},
+		"apiType":            {ServiceName: "orders", APIType: "asyncapi", Version: "2.5.0", Endpoints: orders.Endpoints},
+	}
+	for name, req := range differ {
+		if got := hashOf(req); got == base {
+			t.Errorf("%s must change the hash", name)
+		}
+	}
+
+	// grpc is proto, and only openapi methods are upper-cased.
+	proto := RequireConfig{ServiceName: "s", APIType: "proto", Version: "1.0.0", Endpoints: []EndpointConfig{{Method: "GetOrder", Path: "orders.Orders"}}}
+	grpc := proto
+	grpc.APIType = "grpc"
+	if hashOf(grpc) != hashOf(proto) {
+		t.Error("grpc must hash as proto")
+	}
+	upper := proto
+	upper.Endpoints = []EndpointConfig{{Method: "GETORDER", Path: "orders.Orders"}}
+	if hashOf(upper) == hashOf(proto) {
+		t.Error("a proto method is hashed as written")
+	}
+
+	if got := hashOf(); got != "" {
+		t.Errorf("no endpoints, no hash: got %q", got)
+	}
+	if got := hashOf(RequireConfig{ServiceName: "orders", Version: "1.0.0"}); got != "" {
+		t.Errorf("an entry without endpoints adds nothing: got %q", got)
+	}
+}
+
+func TestCanonicalAPIType(t *testing.T) {
+	for in, want := range map[string]string{"": "openapi", "openapi": "openapi", "AsyncAPI": "asyncapi", "grpc": "proto", "GRPC": "proto", "proto": "proto"} {
+		if got := (RequireConfig{APIType: in}).CanonicalAPIType(); got != want {
+			t.Errorf("%q: want %q, got %q", in, want, got)
+		}
+	}
+}
+
+// The hash takes the version as written in sanshain.yaml: an unquoted 1.10 is
+// "1.10", not the number 1.1.
+func TestRequiresHash_VersionAsWritten(t *testing.T) {
+	hashFor := func(version string) string {
+		t.Helper()
+		cfg, err := LoadConfig(writeConfig(t, `
+sanshainUrl: http://localhost:8080
+serviceName: svc
+requires:
+  - serviceName: orders
+    version: `+version+`
+    outputDirectory: api
+    endpoints:
+      - method: GET
+        path: /orders
+`), io.Discard, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.RequiresHash()
+	}
+	unquoted, quoted, other := hashFor("1.10"), hashFor(`"1.10"`), hashFor("1.1")
+	if unquoted != quoted {
+		t.Errorf("unquoted 1.10 must hash as \"1.10\": %s != %s", unquoted, quoted)
+	}
+	if unquoted == other {
+		t.Error("1.10 must not hash as 1.1")
+	}
+}

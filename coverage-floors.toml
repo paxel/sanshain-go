@@ -6,4 +6,4 @@
 [[parts]]
 name = "go"
 lcov = "coverage/go.lcov"
-floor = 87.10
+floor = 88.05

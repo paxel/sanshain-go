@@ -31,6 +31,7 @@ func main() {
 	changeURL := flag.String("change-url", "", "the pull or merge request behind this build (also: SANSHAIN_CHANGE_URL; default: the runner's own variable)")
 	tickets := flag.String("tickets", "", "ticket ids this build closes, comma-separated (also: SANSHAIN_TICKETS)")
 	note := flag.String("note", "", "one line of intent for this provide (also: SANSHAIN_NOTE)")
+	branch := flag.String("branch", "", "the git branch this build was built from (also: SANSHAIN_BRANCH; default: the runner's own variable, else the repository's git HEAD)")
 	sets := setFlags{}
 	flag.Var(sets, "set", "fill the {{NAME}} placeholders of the annotations in sanshain.yaml, NAME=value; repeatable (also: SANSHAIN_SET_NAME)")
 	showVersion := flag.Bool("version", false, "print the client version and exit")
@@ -94,7 +95,8 @@ func main() {
 
 	switch command {
 	case "provide":
-		origin := api.ResolveOrigin(*buildURL, *changeURL, *tickets, *note, os.Getenv)
+		origin := api.ResolveOrigin(*buildURL, *changeURL, *tickets, *note, *branch, os.Getenv,
+			func() string { return api.GitHead(filepath.Dir(*configPath)) })
 		stability := resolveStability(gaFlag(*ga), os.Getenv("SANSHAIN_GA"), cfg.AutoGa, streamDeclared(stream, neither))
 		err = handleProvide(client, cfg, stability, stream, origin, annotations)
 	case "require":
@@ -422,6 +424,8 @@ func handleRequire(client *api.SanshainClient, cfg *config.SanshainConfig, sc *c
 		fmt.Println("⚠ No requires configured in sanshain.yaml. Skipping. Set strict: true to fail in this case.")
 		return nil
 	}
+
+	client.RequiresHash = cfg.RequiresHash()
 
 	// Each entry stands alone under best effort: a failed call does not keep
 	// the next entry from being downloaded.

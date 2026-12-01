@@ -42,9 +42,11 @@ is left out with a warning of the client.
 _Avoid_: Variable, template, macro
 
 **Origin**:
-Where a build came from, sent with a provide: the build URL, the change URL, tickets and a
-note, from flags or `SANSHAIN_` variables. The two URLs are also read from the CI runner's
-own variables; nothing is read from git.
+Where a build came from, sent with a provide: the build URL, the change URL, tickets, a
+note and the git branch, from flags or `SANSHAIN_` variables. The two URLs and the branch
+are also read from the CI runner's own variables, and the runner names the target branch of
+a pull or merge request. Git is read only for the branch name, as the last resort, from the
+repository's `HEAD` file; no git process is started.
 _Avoid_: Metadata, build info, provenance (that is the release's attestation)
 
 **State file**:

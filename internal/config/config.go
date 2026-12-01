@@ -2,6 +2,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +32,19 @@ type RequireConfig struct {
 	// Format asks for the endpoints in another document format. Only
 	// "openapi" with apiType asyncapi is allowed.
 	Format string `yaml:"format,omitempty"`
+}
+
+// CanonicalAPIType is the apiType as the service's contract spells it: lower
+// case, grpc as proto, and openapi when not set.
+func (r RequireConfig) CanonicalAPIType() string {
+	apiType := strings.ToLower(r.APIType)
+	switch apiType {
+	case "":
+		return "openapi"
+	case "grpc":
+		return "proto"
+	}
+	return apiType
 }
 
 // ProvideConfig is one provides entry of sanshain.yaml: a specification file
@@ -75,6 +90,35 @@ type SanshainConfig struct {
 	Provide     *ProvideConfig  `yaml:"provide,omitempty"`
 	Provides    []ProvideConfig `yaml:"provides,omitempty"`
 	Requires    []RequireConfig `yaml:"requires,omitempty"`
+}
+
+// RequiresHash is the hash of the requires section that every require sends
+// as requires_hash (Sanshain Service 2.18.0), computed the same way in every
+// Sanshain client. One line per endpoint: serviceName, the canonical apiType,
+// version, method (upper case for openapi, as written otherwise) and path,
+// joined by a tab and ended by a newline. The lines are sorted by their UTF-8
+// bytes, a repeated line counts once, and the hash is the SHA-256 of the
+// lines, as 64 lower-case hex digits. outputDirectory and format change files,
+// not the set, and are left out. "" when the section has no endpoint.
+func (c *SanshainConfig) RequiresHash() string {
+	var lines []string
+	for _, req := range c.Requires {
+		apiType := req.CanonicalAPIType()
+		for _, e := range req.Endpoints {
+			method := e.Method
+			if apiType == "openapi" {
+				method = strings.ToUpper(method)
+			}
+			lines = append(lines, strings.Join([]string{req.ServiceName, apiType, req.Version, method, e.Path}, "\t")+"\n")
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	// Go compares strings byte by byte: the order of their UTF-8 bytes.
+	slices.Sort(lines)
+	sum := sha256.Sum256([]byte(strings.Join(slices.Compact(lines), "")))
+	return hex.EncodeToString(sum[:])
 }
 
 // ErrUnknownFieldsStrict is returned when strict mode rejects unknown
