@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -737,5 +738,79 @@ func TestAtLeast(t *testing.T) {
 		if got := atLeast(v, 2, 4, 0); got != want {
 			t.Errorf("atLeast(%q) = %v, want %v", v, got, want)
 		}
+	}
+}
+
+const testHash = "9ec074b7c58fcb5bf4dae1e12d285a617adf3310785b31d33ac4e0820afa35ca"
+
+// Every require sends the client's RequiresHash: on the query of a require,
+// in the body of a bundle; none when it is empty.
+func TestRequire_SendsTheRequiresHash(t *testing.T) {
+	rec := newRecorder(t, http.StatusBadRequest, "openapi: 3.0.3\n")
+	c := NewSanshainClient(rec.URL, "", false)
+	c.RequiresHash = testHash
+	if _, err := c.RequireWithEtag("c", "p", "1.0.0", "/x", "GET", false, "", "", Stream{}, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RequireBundleWithEtag(RequireBundlePayload{ConsumerName: "c", ProducerName: "p", Version: "1.0.0"}, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if q, _ := url.ParseQuery(rec.queries[0]); q.Get("requires_hash") != testHash {
+		t.Errorf("require: want the hash on the query, got %q", rec.queries[0])
+	}
+	if rec.bodies[1]["requires_hash"] != testHash {
+		t.Errorf("bundle: want the hash in the body, got %v", rec.bodies[1])
+	}
+
+	c.RequiresHash = ""
+	_, _ = c.RequireWithEtag("c", "p", "1.0.0", "/x", "GET", false, "", "", Stream{}, "", nil)
+	_, _ = c.RequireBundleWithEtag(RequireBundlePayload{ConsumerName: "c", ProducerName: "p", Version: "1.0.0"}, false, "")
+	if _, present := rec.bodies[3]["requires_hash"]; present || strings.Contains(rec.queries[2], "requires_hash") {
+		t.Errorf("no hash, no field: %q, %v", rec.queries[2], rec.bodies[3])
+	}
+}
+
+// A service before 2.18.0 refuses the hash, a require with 400 and a bundle
+// with 422: the call is repeated without it and the client sends none for the
+// rest of the run. One field per answer, so annotations go first.
+func TestRequire_RepeatsWithoutTheHashWhenAnOldServiceRefusesIt(t *testing.T) {
+	rec := newRecorder(t, http.StatusBadRequest, "openapi: 3.0.3\n", "annotations", "requires_hash")
+	c := NewSanshainClient(rec.URL, "", false)
+	c.RequiresHash = testHash
+	result, err := c.RequireWithEtag("c", "p", "1.0.0", "/orders", "SEND", false, "asyncapi", "", Stream{}, "openapi", filledExample())
+	if err != nil || result.Content != "openapi: 3.0.3\n" {
+		t.Fatalf("want the repeated require to succeed, got %v, %v", result, err)
+	}
+	if len(rec.queries) != 3 || strings.Contains(rec.queries[2], "requires_hash") || !strings.Contains(rec.queries[2], "format=openapi") {
+		t.Errorf("want two repeats, the last without hash and annotations, got %q", rec.queries)
+	}
+	_, _ = c.RequireWithEtag("c", "p", "1.0.0", "/x", "GET", false, "", "", Stream{}, "", nil)
+	if len(rec.queries) != 4 || strings.Contains(rec.queries[3], "requires_hash") {
+		t.Errorf("after a refusal the client sends no hash, got %q", rec.queries)
+	}
+
+	rec = newRecorder(t, http.StatusUnprocessableEntity, "openapi: 3.0.3\n", "requires_hash")
+	c = NewSanshainClient(rec.URL, "", false)
+	c.RequiresHash = testHash
+	payload := RequireBundlePayload{ConsumerName: "c", ProducerName: "p", Version: "1.0.0", Trunk: true}
+	if result, err := c.RequireBundleWithEtag(payload, false, ""); err != nil || result.Content != "openapi: 3.0.3\n" {
+		t.Fatalf("want the repeated bundle to succeed, got %v, %v", result, err)
+	}
+	if _, present := rec.bodies[1]["requires_hash"]; len(rec.bodies) != 2 || present || rec.bodies[1]["trunk"] != true {
+		t.Errorf("want one repeat without the hash, the rest kept, got %v", rec.bodies)
+	}
+	_, _ = c.RequireWithEtag("c", "p", "1.0.0", "/x", "GET", false, "", "", Stream{}, "", nil)
+	if strings.Contains(rec.queries[2], "requires_hash") {
+		t.Errorf("after a refusal the client sends no hash, got %q", rec.queries[2])
+	}
+}
+
+// Another status naming the hash is no refusal of the field: the call fails.
+func TestRequire_TheHashRefusedWithAnotherStatusFails(t *testing.T) {
+	rec := newRecorder(t, http.StatusUnprocessableEntity, "openapi: 3.0.3\n", "requires_hash")
+	c := NewSanshainClient(rec.URL, "", false)
+	c.RequiresHash = testHash
+	if _, err := c.RequireWithEtag("c", "p", "1.0.0", "/x", "GET", false, "", "", Stream{}, "", nil); err == nil || len(rec.queries) != 1 {
+		t.Errorf("want the require to fail without a repeat, got %v, %q", err, rec.queries)
 	}
 }
