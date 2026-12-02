@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -112,14 +111,8 @@ func applyYamlMoves(text string, moves []yamlMove) (string, error) {
 			return "", err
 		}
 		for _, e := range m.endpoints {
-			at, err := replaceValue(lines, first, last, "path", e.Path, e.ReplacedBy.Path)
-			if err != nil {
+			if err := replaceEndpoint(lines, first, last, e); err != nil {
 				return "", err
-			}
-			if !strings.EqualFold(e.Method, e.ReplacedBy.Method) {
-				if err := replaceMethodNear(lines, first, last, at, e.Method, e.ReplacedBy.Method); err != nil {
-					return "", err
-				}
 			}
 		}
 	}
@@ -230,6 +223,9 @@ func valueSpan(line, key, old string) (int, int, bool) {
 
 func replaceValue(lines []string, first, last int, key, old, value string) (int, error) {
 	for i := first; i < last && i < len(lines); i++ {
+		if isComment(lines[i]) {
+			continue
+		}
 		if start, end, ok := valueSpan(lines[i], key, old); ok {
 			lines[i] = lines[i][:start] + value + lines[i][end:]
 			return i, nil
@@ -242,17 +238,72 @@ func replaceValue(lines []string, first, last int, key, old, value string) (int,
 	return 0, fmt.Errorf("%s is not in require %s", what, strings.TrimSpace(lines[first]))
 }
 
-// replaceMethodNear changes the method of the endpoint whose path is on line
-// at: the same line, else the lines next to it.
-func replaceMethodNear(lines []string, first, last, at int, method, value string) error {
-	for _, i := range []int{at, at - 1, at + 1, at - 2, at + 2} {
-		if i < first || i >= last || i >= len(lines) {
-			continue
+func isComment(line string) bool { return strings.HasPrefix(strings.TrimLeft(line, " \t"), "#") }
+
+func isEntry(line string) bool { return strings.HasPrefix(strings.TrimLeft(line, " \t"), "-") }
+
+// endpointMethod finds the method of the endpoint whose path starts at
+// pathStart on line at: within the same braces on a flow-style line, else
+// within the same list entry.
+func endpointMethod(lines []string, first, last, at, pathStart int) (int, int, int, bool) {
+	line := lines[at]
+	if open := strings.LastIndex(line[:pathStart], "{"); open >= 0 {
+		end := len(line)
+		if c := strings.Index(line[pathStart:], "}"); c >= 0 {
+			end = pathStart + c
 		}
-		if start, end, ok := valueSpan(lines[i], "method", ""); ok && strings.EqualFold(lines[i][start:end], method) {
-			lines[i] = lines[i][:start] + value + lines[i][end:]
-			return nil
+		start, stop, ok := valueSpan(line[open:end], "method", "")
+		return at, open + start, open + stop, ok
+	}
+	entryStart, entryEnd := first, last
+	for j := at; j >= first; j-- {
+		if isEntry(lines[j]) {
+			entryStart = j
+			break
 		}
 	}
-	return errors.New("method " + method + " next to path is not in require " + strings.TrimSpace(lines[first]))
+	for j := at + 1; j < last && j < len(lines); j++ {
+		if isEntry(lines[j]) {
+			entryEnd = j
+			break
+		}
+	}
+	for j := entryStart; j < entryEnd && j < len(lines); j++ {
+		if isComment(lines[j]) {
+			continue
+		}
+		if start, stop, ok := valueSpan(lines[j], "method", ""); ok {
+			return j, start, stop, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// replaceEndpoint moves one required endpoint: the entry whose path and
+// method both match, never another endpoint of the same path.
+func replaceEndpoint(lines []string, first, last int, e api.PlannedReplacement) error {
+	for at := first; at < last && at < len(lines); at++ {
+		if isComment(lines[at]) {
+			continue
+		}
+		pathStart, pathEnd, ok := valueSpan(lines[at], "path", e.Path)
+		if !ok {
+			continue
+		}
+		ml, ms, me, ok := endpointMethod(lines, first, last, at, pathStart)
+		if !ok || !strings.EqualFold(lines[ml][ms:me], e.Method) {
+			continue
+		}
+		change := !strings.EqualFold(e.Method, e.ReplacedBy.Method)
+		later := ml > at || (ml == at && ms > pathStart)
+		if change && later {
+			lines[ml] = lines[ml][:ms] + e.ReplacedBy.Method + lines[ml][me:]
+		}
+		lines[at] = lines[at][:pathStart] + e.ReplacedBy.Path + lines[at][pathEnd:]
+		if change && !later {
+			lines[ml] = lines[ml][:ms] + e.ReplacedBy.Method + lines[ml][me:]
+		}
+		return nil
+	}
+	return fmt.Errorf("%s %s is not in require %s", e.Method, e.Path, strings.TrimSpace(lines[first]))
 }

@@ -174,6 +174,24 @@ func TestHandleUpgradeBranches(t *testing.T) {
 	}
 }
 
+func TestApplyYamlMovesPicksTheEndpointByMethodAndPathAndSkipsComments(t *testing.T) {
+	text := "requires:\n  - serviceName: a\n    # version: 0.0.1\n    version: 1.0.0\n    endpoints:\n      - method: GET\n        path: /orders\n      - method: POST\n        # path: /orders\n        path: /orders\n      - { method: GET, path: /x }\n      - { path: /x, method: PUT }\n"
+	moved, err := applyYamlMoves(text, []yamlMove{{index: 0, version: "1.1.0", endpoints: []api.PlannedReplacement{
+		replacement("POST", "/orders", "PUT", "/v2/orders"), replacement("PUT", "/x", "PATCH", "/y")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.NewReplacer("    version: 1.0.0", "    version: 1.1.0",
+		"      - method: POST\n        # path: /orders\n        path: /orders\n", "      - method: PUT\n        # path: /orders\n        path: /v2/orders\n",
+		"{ path: /x, method: PUT }", "{ path: /y, method: PATCH }").Replace(text)
+	if moved != want {
+		t.Errorf("got\n%s\nwant\n%s", moved, want)
+	}
+	if _, err := applyYamlMoves(text, []yamlMove{{index: 0, version: "1.1.0", endpoints: []api.PlannedReplacement{replacement("DELETE", "/orders", "GET", "/z")}}}); err == nil {
+		t.Error("a method the path does not have must fail")
+	}
+}
+
 func TestReplaceMethodNearRefusesAFarMethod(t *testing.T) {
 	text := "requires:\n  - serviceName: a\n    version: 1.0.0\n    endpoints:\n      - path: /x\nstrict: true\n"
 	if _, err := applyYamlMoves(text, []yamlMove{{index: 0, version: "1.1.0", endpoints: []api.PlannedReplacement{replacement("GET", "/x", "POST", "/y")}}}); err == nil {
@@ -185,5 +203,24 @@ func TestReplaceMethodNearRefusesAFarMethod(t *testing.T) {
 	}
 	if isTopLevelKey("") || isTopLevelKey("1abc: x") || isTopLevelKey("a b: x") {
 		t.Error("not top-level keys")
+	}
+}
+
+func TestEndpointMethodEdges(t *testing.T) {
+	// A flow entry without a method, and one left open, are no match.
+	for _, text := range []string{
+		"requires:\n  - serviceName: a\n    version: 1.0.0\n    endpoints: [{ path: /x }]\n",
+		"requires:\n  - serviceName: a\n    version: 1.0.0\n    endpoints: [{ path: /x\n",
+		"requires:\n  - serviceName: a\n    version: 1.0.0\n    endpoints:\n      - path: /x\n        # method: GET\n",
+	} {
+		if _, err := applyYamlMoves(text, []yamlMove{{index: 0, version: "1.1.0", endpoints: []api.PlannedReplacement{replacement("GET", "/x", "GET", "/y")}}}); err == nil {
+			t.Errorf("no method must fail:\n%s", text)
+		}
+	}
+	// The method after the path in a block entry moves too.
+	text := "requires:\n  - serviceName: a\n    version: 1.0.0\n    endpoints:\n      - path: /x\n        method: GET\n"
+	moved, err := applyYamlMoves(text, []yamlMove{{index: 0, version: "1.1.0", endpoints: []api.PlannedReplacement{replacement("GET", "/x", "POST", "/y")}}})
+	if err != nil || !strings.Contains(moved, "      - path: /y\n        method: POST\n") {
+		t.Errorf("got %v\n%s", err, moved)
 	}
 }
