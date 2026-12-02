@@ -253,6 +253,10 @@ type SanshainClient struct {
 	// last TakeWarnings.
 	warnings []string
 
+	// upgrades are the X-Sanshain-Upgrade proposals of requires since the
+	// last TakeUpgrades (sango-1012).
+	upgrades []UpgradeProposal
+
 	// annotationsRefused is set once the service refused annotations: later
 	// calls send none.
 	annotationsRefused bool
@@ -272,6 +276,98 @@ func (c *SanshainClient) TakeWarnings() []string {
 	w := c.warnings
 	c.warnings = nil
 	return w
+}
+
+// AlertCat is printed once before the upgrade notices of a run and before
+// what the upgrade command moves (sango-1012).
+const AlertCat = " /\\_/\\   !\n( o.o )  !  upgrade available\n > ^ <   !"
+
+// UpgradeProposal is a newer version a require could move to: one none of
+// its endpoints breaks in.
+type UpgradeProposal struct {
+	Producer string
+	Version  string
+	Upgrade  string
+}
+
+// Notice is the line the require command prints for the proposal.
+func (u UpgradeProposal) Notice() string {
+	return fmt.Sprintf("Sanshain: %s %s -> %s breaks none of your endpoints. Run 'sanshain-go upgrade' to move sanshain.yaml.", u.Producer, u.Version, u.Upgrade)
+}
+
+// TakeUpgrades returns the upgrade proposals received since the last call.
+func (c *SanshainClient) TakeUpgrades() []UpgradeProposal {
+	u := c.upgrades
+	c.upgrades = nil
+	return u
+}
+
+// noteUpgrade keeps a require answer's X-Sanshain-Upgrade. Information,
+// never a warning.
+func (c *SanshainClient) noteUpgrade(resp *http.Response, producer, version string) {
+	if upgrade := strings.TrimSpace(resp.Header.Get("X-Sanshain-Upgrade")); upgrade != "" {
+		c.upgrades = append(c.upgrades, UpgradeProposal{Producer: producer, Version: version, Upgrade: upgrade})
+	}
+}
+
+// PlannedEndpoint is one endpoint as the upgrade plan names it.
+type PlannedEndpoint struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
+}
+
+// PlannedReplacement is a required endpoint that moves to its replacement.
+type PlannedReplacement struct {
+	Method     string          `json:"method"`
+	Path       string          `json:"path"`
+	ReplacedBy PlannedEndpoint `json:"replaced_by"`
+}
+
+// PlannedUpgrade is what one require can move to (Sanshain Service 2.20.0).
+type PlannedUpgrade struct {
+	ProducerName string               `json:"producername"`
+	Version      string               `json:"version"`
+	Found        bool                 `json:"found"`
+	Upgrade      *string              `json:"upgrade"`
+	Replaced     []PlannedReplacement `json:"replaced"`
+}
+
+// PlanRequire is one require of sanshain.yaml in an upgrade plan request.
+type PlanRequire struct {
+	ProducerName string            `json:"producername"`
+	APIType      string            `json:"api_type"`
+	Version      string            `json:"version"`
+	Endpoints    []PlannedEndpoint `json:"endpoints"`
+}
+
+// UpgradePlan asks Sanshain Service 2.20.0 what every require can move to.
+// Records nothing. A nil plan and no error: the service has no upgrade plan.
+func (c *SanshainClient) UpgradePlan(requires []PlanRequire) ([]PlannedUpgrade, error) {
+	resp, err := c.send(http.MethodPost, "/upgrade-plan", map[string]any{"requires": requires}, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := c.readBody(resp)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("upgrade plan failed with status %d: %s", resp.StatusCode, sanitize(body))
+	}
+	var answer struct {
+		Plan []PlannedUpgrade `json:"plan"`
+	}
+	if err := json.Unmarshal([]byte(body), &answer); err != nil {
+		return nil, err
+	}
+	if answer.Plan == nil {
+		answer.Plan = []PlannedUpgrade{}
+	}
+	return answer.Plan, nil
 }
 
 // do sends req and collects the response's Sanshain-Warning header lines
@@ -824,6 +920,7 @@ func (c *SanshainClient) RequireWithEtag(consumerName, producerName, version, re
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	c.noteUpgrade(resp, producerName, version)
 	if resp.StatusCode == http.StatusNotModified {
 		return &RequireResult{NotModified: true}, nil
 	}
@@ -889,6 +986,7 @@ func (c *SanshainClient) RequireBundleWithEtag(payload RequireBundlePayload, com
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	c.noteUpgrade(resp, payload.ProducerName, payload.Version)
 	if resp.StatusCode == http.StatusNotModified {
 		return &RequireResult{NotModified: true}, nil
 	}

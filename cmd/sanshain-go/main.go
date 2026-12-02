@@ -103,6 +103,8 @@ func main() {
 		err = handleRequire(client, cfg, sc, stream, annotations)
 	case "catalog":
 		err = handleCatalog(client, cfg, stream, annotations)
+	case "upgrade":
+		err = handleUpgrade(client, cfg, *configPath)
 	default:
 		fmt.Printf("Unknown command: %s\n", command)
 		usage()
@@ -217,6 +219,7 @@ func usage() {
 	fmt.Println("  provide   Upload local API spec(s) to Sanshain (version read from the spec file)")
 	fmt.Println("  require   Download version-pinned specs from Sanshain")
 	fmt.Println("  catalog   Push the catalogInfo file (Backstage catalog-info.yaml); needs Sanshain Service 2.4.0+")
+	fmt.Println("  upgrade   Move the pinned versions in sanshain.yaml to the newest compatible ones; never commits; needs Sanshain Service 2.20.0+")
 	fmt.Println("Flags:")
 	flag.PrintDefaults()
 }
@@ -434,6 +437,7 @@ func handleRequire(client *api.SanshainClient, cfg *config.SanshainConfig, sc *c
 			return err
 		}
 	}
+	printUpgrades(client.TakeUpgrades())
 
 	return nil
 }
