@@ -814,3 +814,38 @@ func TestRequire_TheHashRefusedWithAnotherStatusFails(t *testing.T) {
 		t.Errorf("want the require to fail without a repeat, got %v, %q", err, rec.queries)
 	}
 }
+
+func TestPushCatalogTaggedSendsTheTagAndDropsItForAnOldService(t *testing.T) {
+	var bodies []map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		bodies = append(bodies, body)
+		if _, tagged := body["tag"]; tagged && len(bodies) == 1 {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte("Failed to deserialize the JSON body into the target type: unknown field `tag`, expected one of `catalog_info_yaml`, `trunk`"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"system":"s","trunk":false,"resources":[],"recorded":true}`))
+	}))
+	defer ts.Close()
+
+	client := NewSanshainClient(ts.URL, "", false)
+	resp, err := client.PushCatalogTagged("s", "kind: Component", false, "release-7", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Recorded || len(bodies) != 2 {
+		t.Fatalf("expected a retry, got %d calls", len(bodies))
+	}
+	if bodies[0]["tag"] != "release-7" {
+		t.Errorf("first call should carry the tag: %v", bodies[0])
+	}
+	if _, tagged := bodies[1]["tag"]; tagged {
+		t.Errorf("the retry must drop the tag: %v", bodies[1])
+	}
+	if len(client.TakeWarnings()) != 0 {
+		t.Error("a refused tag is no strict warning")
+	}
+}

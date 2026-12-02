@@ -597,7 +597,7 @@ func handleCatalog(client *api.SanshainClient, cfg *config.SanshainConfig, strea
 	}
 
 	fmt.Printf("Pushing catalog %s for %s to %s...\n", cfg.CatalogInfo, cfg.ServiceName, client.BaseURL)
-	resp, err := client.PushCatalog(cfg.ServiceName, string(content), stream.Trunk, cfg.Compression, annotations)
+	resp, err := client.PushCatalogTagged(cfg.ServiceName, string(content), stream.Trunk, stream.Tag, cfg.Compression, annotations)
 	warnings := client.TakeWarnings()
 	// The header names the reason; a service sending none still warns.
 	if err == nil && !resp.Recorded && len(warnings) == 0 {
