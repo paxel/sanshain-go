@@ -814,3 +814,106 @@ func TestRequire_TheHashRefusedWithAnotherStatusFails(t *testing.T) {
 		t.Errorf("want the require to fail without a repeat, got %v, %q", err, rec.queries)
 	}
 }
+
+func TestPushCatalogTaggedSendsTheTagAndDropsItForAnOldService(t *testing.T) {
+	var bodies []map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		bodies = append(bodies, body)
+		if _, tagged := body["tag"]; tagged && len(bodies) == 1 {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte("Failed to deserialize the JSON body into the target type: unknown field `tag`, expected one of `catalog_info_yaml`, `trunk`"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"system":"s","trunk":false,"resources":[],"recorded":true}`))
+	}))
+	defer ts.Close()
+
+	client := NewSanshainClient(ts.URL, "", false)
+	resp, err := client.PushCatalogTagged("s", "kind: Component", false, "release-7", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Recorded || len(bodies) != 2 {
+		t.Fatalf("expected a retry, got %d calls", len(bodies))
+	}
+	if bodies[0]["tag"] != "release-7" {
+		t.Errorf("first call should carry the tag: %v", bodies[0])
+	}
+	if _, tagged := bodies[1]["tag"]; tagged {
+		t.Errorf("the retry must drop the tag: %v", bodies[1])
+	}
+	if len(client.TakeWarnings()) != 0 {
+		t.Error("a refused tag is no strict warning")
+	}
+}
+
+func TestRequireNotesTheUpgradeProposalOn200And304(t *testing.T) {
+	calls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("X-Sanshain-Upgrade", "1.5.0")
+		if r.URL.Path == "/require-bundle" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write([]byte("openapi: 3.0.3\n"))
+	}))
+	defer ts.Close()
+	client := NewSanshainClient(ts.URL, "", false)
+	if _, err := client.RequireWithEtag("shop", "orders", "1.0.0", "/orders", "GET", false, "openapi", "", Stream{}, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.RequireBundleWithEtag(RequireBundlePayload{ConsumerName: "shop", ProducerName: "billing", Version: "2.0.0"}, false, "e"); err != nil {
+		t.Fatal(err)
+	}
+	upgrades := client.TakeUpgrades()
+	if len(upgrades) != 2 || upgrades[0] != (UpgradeProposal{Producer: "orders", Version: "1.0.0", Upgrade: "1.5.0"}) || upgrades[1].Producer != "billing" {
+		t.Fatalf("unexpected upgrades %v", upgrades)
+	}
+	want := "Sanshain: orders 1.0.0 -> 1.5.0 breaks none of your endpoints. Run 'sanshain-go upgrade' to move sanshain.yaml."
+	if upgrades[0].Notice() != want {
+		t.Errorf("notice: %q", upgrades[0].Notice())
+	}
+	if len(client.TakeUpgrades()) != 0 || len(client.TakeWarnings()) != 0 {
+		t.Error("taken once, and no warning")
+	}
+}
+
+func TestUpgradePlanAnswersAndFailures(t *testing.T) {
+	status, body := http.StatusOK, `{"plan":[{"producername":"orders","version":"1.0.0","found":true,"upgrade":"1.2.0","replaced":[]}]}`
+	var sent map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &sent)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer ts.Close()
+	client := NewSanshainClient(ts.URL, "", false)
+	plan, err := client.UpgradePlan([]PlanRequire{{ProducerName: "orders", APIType: "openapi", Version: "1.0.0", Endpoints: []PlannedEndpoint{{Method: "GET", Path: "/orders"}}}})
+	if err != nil || len(plan) != 1 || plan[0].Upgrade == nil || *plan[0].Upgrade != "1.2.0" {
+		t.Fatalf("plan %v %v", plan, err)
+	}
+	if requires, _ := sent["requires"].([]any); len(requires) != 1 {
+		t.Errorf("sent %v", sent)
+	}
+	status, body = http.StatusNotFound, ""
+	if plan, err := client.UpgradePlan(nil); plan != nil || err != nil {
+		t.Errorf("404: %v %v", plan, err)
+	}
+	status, body = http.StatusInternalServerError, "boom"
+	if _, err := client.UpgradePlan(nil); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Errorf("500: %v", err)
+	}
+	status, body = http.StatusOK, "not json"
+	if _, err := client.UpgradePlan(nil); err == nil {
+		t.Error("bad json must fail")
+	}
+	status, body = http.StatusOK, `{}`
+	if plan, err := client.UpgradePlan(nil); err != nil || plan == nil || len(plan) != 0 {
+		t.Errorf("empty plan: %v %v", plan, err)
+	}
+}

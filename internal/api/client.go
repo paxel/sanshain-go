@@ -253,6 +253,10 @@ type SanshainClient struct {
 	// last TakeWarnings.
 	warnings []string
 
+	// upgrades are the X-Sanshain-Upgrade proposals of requires since the
+	// last TakeUpgrades (sango-1012).
+	upgrades []UpgradeProposal
+
 	// annotationsRefused is set once the service refused annotations: later
 	// calls send none.
 	annotationsRefused bool
@@ -272,6 +276,98 @@ func (c *SanshainClient) TakeWarnings() []string {
 	w := c.warnings
 	c.warnings = nil
 	return w
+}
+
+// AlertCat is printed once before the upgrade notices of a run and before
+// what the upgrade command moves (sango-1012).
+const AlertCat = " /\\_/\\   !\n( o.o )  !  upgrade available\n > ^ <   !"
+
+// UpgradeProposal is a newer version a require could move to: one none of
+// its endpoints breaks in.
+type UpgradeProposal struct {
+	Producer string
+	Version  string
+	Upgrade  string
+}
+
+// Notice is the line the require command prints for the proposal.
+func (u UpgradeProposal) Notice() string {
+	return fmt.Sprintf("Sanshain: %s %s -> %s breaks none of your endpoints. Run 'sanshain-go upgrade' to move sanshain.yaml.", u.Producer, u.Version, u.Upgrade)
+}
+
+// TakeUpgrades returns the upgrade proposals received since the last call.
+func (c *SanshainClient) TakeUpgrades() []UpgradeProposal {
+	u := c.upgrades
+	c.upgrades = nil
+	return u
+}
+
+// noteUpgrade keeps a require answer's X-Sanshain-Upgrade. Information,
+// never a warning.
+func (c *SanshainClient) noteUpgrade(resp *http.Response, producer, version string) {
+	if upgrade := strings.TrimSpace(resp.Header.Get("X-Sanshain-Upgrade")); upgrade != "" {
+		c.upgrades = append(c.upgrades, UpgradeProposal{Producer: producer, Version: version, Upgrade: upgrade})
+	}
+}
+
+// PlannedEndpoint is one endpoint as the upgrade plan names it.
+type PlannedEndpoint struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
+}
+
+// PlannedReplacement is a required endpoint that moves to its replacement.
+type PlannedReplacement struct {
+	Method     string          `json:"method"`
+	Path       string          `json:"path"`
+	ReplacedBy PlannedEndpoint `json:"replaced_by"`
+}
+
+// PlannedUpgrade is what one require can move to (Sanshain Service 2.20.0).
+type PlannedUpgrade struct {
+	ProducerName string               `json:"producername"`
+	Version      string               `json:"version"`
+	Found        bool                 `json:"found"`
+	Upgrade      *string              `json:"upgrade"`
+	Replaced     []PlannedReplacement `json:"replaced"`
+}
+
+// PlanRequire is one require of sanshain.yaml in an upgrade plan request.
+type PlanRequire struct {
+	ProducerName string            `json:"producername"`
+	APIType      string            `json:"api_type"`
+	Version      string            `json:"version"`
+	Endpoints    []PlannedEndpoint `json:"endpoints"`
+}
+
+// UpgradePlan asks Sanshain Service 2.20.0 what every require can move to.
+// Records nothing. A nil plan and no error: the service has no upgrade plan.
+func (c *SanshainClient) UpgradePlan(requires []PlanRequire) ([]PlannedUpgrade, error) {
+	resp, err := c.send(http.MethodPost, "/upgrade-plan", map[string]any{"requires": requires}, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := c.readBody(resp)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("upgrade plan failed with status %d: %s", resp.StatusCode, sanitize(body))
+	}
+	var answer struct {
+		Plan []PlannedUpgrade `json:"plan"`
+	}
+	if err := json.Unmarshal([]byte(body), &answer); err != nil {
+		return nil, err
+	}
+	if answer.Plan == nil {
+		answer.Plan = []PlannedUpgrade{}
+	}
+	return answer.Plan, nil
 }
 
 // do sends req and collects the response's Sanshain-Warning header lines
@@ -665,12 +761,13 @@ func decodeProvideResponse(body string) (*ProvideResponse, error) {
 	return &provideResp, nil
 }
 
-// CatalogPushPayload is the body of PUT /catalog/{systemname}. It has no tag
-// field: the server answers 422 to unknown fields, and only a trunk build
-// says anything about its stream.
+// CatalogPushPayload is the body of PUT /catalog/{systemname}. A trunk build
+// sends trunk, a tagged build its Sanshain tag (Sanshain Service 2.20.0 keeps
+// the push in that sanshain-branch; an older one answers 422 to the field).
 type CatalogPushPayload struct {
 	CatalogInfoYaml string `json:"catalog_info_yaml"`
 	Trunk           bool   `json:"trunk,omitempty"`
+	Tag             string `json:"tag,omitempty"`
 	// The system annotations; omitted when none.
 	Annotations []Annotation `json:"annotations,omitempty"`
 }
@@ -689,7 +786,18 @@ type CatalogPushResponse struct {
 // system ones of annotations. It needs Sanshain Service 2.4.0 or later; an
 // older server answers 404.
 func (c *SanshainClient) PushCatalog(systemName, catalogInfoYaml string, trunk, compression bool, annotations []Annotation) (*CatalogPushResponse, error) {
-	payload := CatalogPushPayload{CatalogInfoYaml: catalogInfoYaml, Trunk: trunk, Annotations: c.annotationsToSend(annotations, false)}
+	return c.PushCatalogTagged(systemName, catalogInfoYaml, trunk, "", compression, annotations)
+}
+
+// CatalogTagDroppedWarning is what a client says when a service before 2.20.0
+// refuses the catalog push's Sanshain tag. A plain log line: strict mode does
+// not fail on it.
+const CatalogTagDroppedWarning = "Sanshain Service before 2.20.0 does not take the catalog tag; pushed without it"
+
+// PushCatalogTagged is PushCatalog with the build's Sanshain tag. A service
+// that refuses the tag gets the push again without it, with a warning.
+func (c *SanshainClient) PushCatalogTagged(systemName, catalogInfoYaml string, trunk bool, tag string, compression bool, annotations []Annotation) (*CatalogPushResponse, error) {
+	payload := CatalogPushPayload{CatalogInfoYaml: catalogInfoYaml, Trunk: trunk, Tag: tag, Annotations: c.annotationsToSend(annotations, false)}
 	resp, err := c.send(http.MethodPut, "/catalog/"+url.PathEscape(systemName), payload, compression, nil)
 	if err != nil {
 		return nil, err
@@ -702,7 +810,11 @@ func (c *SanshainClient) PushCatalog(systemName, catalogInfoYaml string, trunk, 
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if c.refusedAnnotations(payload.Annotations, resp.StatusCode, http.StatusUnprocessableEntity, body) {
-			return c.PushCatalog(systemName, catalogInfoYaml, trunk, compression, nil)
+			return c.PushCatalogTagged(systemName, catalogInfoYaml, trunk, tag, compression, nil)
+		}
+		if tag != "" && resp.StatusCode == http.StatusUnprocessableEntity && strings.Contains(body, "unknown field `tag`") {
+			fmt.Fprintln(os.Stderr, "⚠ "+CatalogTagDroppedWarning)
+			return c.PushCatalogTagged(systemName, catalogInfoYaml, trunk, "", compression, annotations)
 		}
 		return nil, c.catalogFailure(resp, body)
 	}
@@ -808,6 +920,7 @@ func (c *SanshainClient) RequireWithEtag(consumerName, producerName, version, re
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	c.noteUpgrade(resp, producerName, version)
 	if resp.StatusCode == http.StatusNotModified {
 		return &RequireResult{NotModified: true}, nil
 	}
@@ -873,6 +986,7 @@ func (c *SanshainClient) RequireBundleWithEtag(payload RequireBundlePayload, com
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	c.noteUpgrade(resp, payload.ProducerName, payload.Version)
 	if resp.StatusCode == http.StatusNotModified {
 		return &RequireResult{NotModified: true}, nil
 	}

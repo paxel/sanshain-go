@@ -68,10 +68,11 @@ func TestCatalog_StreamFlags(t *testing.T) {
 		name      string
 		args      []string
 		wantTrunk bool
+		wantTag   string
 	}{
-		{"trunk build sends trunk", []string{"--trunk"}, true},
-		{"plain build omits trunk", nil, false},
-		{"tag build sends neither trunk nor tag", []string{"--tag", "R1"}, false},
+		{"trunk build sends trunk", []string{"--trunk"}, true, ""},
+		{"plain build omits trunk", nil, false, ""},
+		{"tag build sends its Sanshain tag", []string{"--tag", "R1"}, false, "R1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,8 +100,12 @@ func TestCatalog_StreamFlags(t *testing.T) {
 			if !tc.wantTrunk && present {
 				t.Errorf("trunk must be omitted, got %v", body)
 			}
-			if _, present := body["tag"]; present {
-				t.Errorf("tag must never be sent, got %v", body)
+			tag, present := body["tag"]
+			if tc.wantTag == "" && present {
+				t.Errorf("tag must be omitted, got %v", body)
+			}
+			if tc.wantTag != "" && tag != tc.wantTag {
+				t.Errorf("expected tag %q, got %v", tc.wantTag, body)
 			}
 		})
 	}

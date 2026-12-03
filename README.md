@@ -49,6 +49,7 @@ With `SANSHAIN_URL` and `SANSHAIN_TOKEN` in the environment (flags go before the
 sanshain-go provide          # snapshot (the default)
 sanshain-go --ga provide     # immutable GA, from the release pipeline
 sanshain-go require          # writes internal/api/auth/auth-service.yaml
+sanshain-go upgrade          # moves the pins in sanshain.yaml; review the diff, commit it
 ```
 
 ## License
