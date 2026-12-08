@@ -122,3 +122,103 @@ func TestRequire_EtagPerOutputDirectoryAndLostFile(t *testing.T) {
 		t.Errorf("expected the deleted file fetched again: %v", err)
 	}
 }
+
+// outputFile names the file of a single require and of a bundle; an entry
+// without it keeps the computed name.
+func TestRequire_OutputFileNamesTheFile(t *testing.T) {
+	srv := etagServer(t)
+	cfgPath, dir := requireProject(t, srv.URL, `  - serviceName: single
+    version: 1.0.0
+    outputDirectory: gen
+    outputFile: single-api.yaml
+    endpoints:
+      - method: GET
+        path: /x
+  - serviceName: bundle
+    version: 1.0.0
+    outputDirectory: gen
+    outputFile: bundle-api.yaml
+    endpoints:
+      - method: GET
+        path: /x
+      - method: GET
+        path: /y
+  - serviceName: plain
+    version: 1.0.0
+    outputDirectory: gen
+    endpoints:
+      - method: GET
+        path: /x
+      - method: GET
+        path: /y
+`)
+	stdout, _, code := runMain(t, nil, "--config", cfgPath, "require")
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d: %s", code, stdout)
+	}
+	for _, file := range []string{"single-api.yaml", "bundle-api.yaml", "plain_bundle.yaml"} {
+		if _, err := os.Stat(filepath.Join(dir, "gen", file)); err != nil {
+			t.Errorf("expected %s: %v", file, err)
+		}
+	}
+	for _, file := range []string{"single.yaml", "bundle_bundle.yaml"} {
+		if _, err := os.Stat(filepath.Join(dir, "gen", file)); !os.IsNotExist(err) {
+			t.Errorf("expected no %s, got %v", file, err)
+		}
+	}
+}
+
+// The stored ETag is sent only while the file outputFile names exists: a
+// deleted or renamed file is fetched again, and the old file is left alone.
+func TestRequire_OutputFileEtagNeedsTheFile(t *testing.T) {
+	rs := newRequireServer(t, openapiDoc, `"e1"`, "")
+	cfgPath, dir := requireProject(t, rs.URL, `  - serviceName: users
+    version: 1.0.0
+    outputDirectory: gen
+    outputFile: api.yaml
+    endpoints:
+      - method: GET
+        path: /x
+`)
+	cfg, err := config.LoadConfig(cfgPath, &strings.Builder{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := cache.NewSanshainCache(t.TempDir())
+	client := api.NewSanshainClient(rs.URL, "", false)
+	named := filepath.Join(dir, "gen", "api.yaml")
+	run := func() {
+		t.Helper()
+		if err := handleRequire(client, cfg, sc, api.Stream{}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	run()
+	run()
+	if err := os.Remove(named); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if _, err := os.Stat(named); err != nil {
+		t.Errorf("expected the deleted file fetched again: %v", err)
+	}
+	renamed := "renamed.yaml"
+	cfg.Requires[0].OutputFile = &renamed
+	run()
+
+	want := []string{"", `"e1"`, "", ""}
+	if len(rs.requests) != len(want) {
+		t.Fatalf("expected %d requests, got %d", len(want), len(rs.requests))
+	}
+	for i, etag := range want {
+		if got := rs.requests[i].Header.Get("If-None-Match"); got != etag {
+			t.Errorf("request %d: expected If-None-Match %q, got %q", i, etag, got)
+		}
+	}
+	for _, file := range []string{named, filepath.Join(dir, "gen", renamed)} {
+		if _, err := os.Stat(file); err != nil {
+			t.Errorf("expected %s: %v", file, err)
+		}
+	}
+}

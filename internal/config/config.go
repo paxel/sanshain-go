@@ -32,6 +32,27 @@ type RequireConfig struct {
 	// Format asks for the endpoints in another document format. Only
 	// "openapi" with apiType asyncapi is allowed.
 	Format string `yaml:"format,omitempty"`
+	// OutputFile names the file the require writes inside OutputDirectory,
+	// as written; nil when not set, so the name is computed (FileName).
+	OutputFile *string `yaml:"outputFile,omitempty"`
+}
+
+// FileName is the name of the file the require writes inside its output
+// directory: outputFile as written when set, else <serviceName>.<ext> for one
+// endpoint and <serviceName>_bundle.<ext> for two or more, with ext proto for
+// proto and yaml otherwise.
+func (r RequireConfig) FileName() string {
+	if r.OutputFile != nil {
+		return *r.OutputFile
+	}
+	ext := "yaml"
+	if r.CanonicalAPIType() == "proto" {
+		ext = "proto"
+	}
+	if len(r.Endpoints) == 1 {
+		return r.ServiceName + "." + ext
+	}
+	return r.ServiceName + "_bundle." + ext
 }
 
 // CanonicalAPIType is the apiType as the service's contract spells it: lower
@@ -98,8 +119,8 @@ type SanshainConfig struct {
 // version, method (upper case for openapi, as written otherwise) and path,
 // joined by a tab and ended by a newline. The lines are sorted by their UTF-8
 // bytes, a repeated line counts once, and the hash is the SHA-256 of the
-// lines, as 64 lower-case hex digits. outputDirectory and format change files,
-// not the set, and are left out. "" when the section has no endpoint.
+// lines, as 64 lower-case hex digits. outputDirectory, outputFile and format
+// change files, not the set, and are left out. "" when the section has no endpoint.
 func (c *SanshainConfig) RequiresHash() string {
 	var lines []string
 	for _, req := range c.Requires {
@@ -191,7 +212,27 @@ func parseAndValidate(data []byte, doc *yaml.Node, baseDir string) (*SanshainCon
 
 	resolvePaths(&config, baseDir)
 
+	if err := checkOutputCollisions(&config); err != nil {
+		return nil, err
+	}
+
 	return &config, nil
+}
+
+// checkOutputCollisions refuses two requires entries that write the same file:
+// the resolved output directory joined with the file name, from outputFile or
+// computed.
+func checkOutputCollisions(config *SanshainConfig) error {
+	seen := make(map[string]int, len(config.Requires))
+	for i, req := range config.Requires {
+		path := filepath.Join(req.OutputDirectory, req.FileName())
+		if j, taken := seen[path]; taken {
+			return fmt.Errorf("requires[%d] (%s) and requires[%d] (%s) both write %s — give one of them another outputFile or outputDirectory",
+				j, config.Requires[j].ServiceName, i, req.ServiceName, path)
+		}
+		seen[path] = i
+	}
+	return nil
 }
 
 // resolvePaths makes every relative path in the config relative to the
@@ -339,6 +380,11 @@ func validateConfig(config *SanshainConfig) error {
 		if req.OutputDirectory == "" {
 			return fmt.Errorf("missing outputDirectory in requires[%d]", i)
 		}
+		if req.OutputFile != nil && !isPlainFileName(*req.OutputFile) {
+			return fmt.Errorf(
+				"requires[%d] (%s): outputFile '%s' is not a plain file name — name a file inside outputDirectory, without '/' or '\\', not '.' or '..' and not blank",
+				i, req.ServiceName, *req.OutputFile)
+		}
 		if len(req.Endpoints) == 0 {
 			return fmt.Errorf("missing or empty endpoints in requires[%d]", i)
 		}
@@ -354,6 +400,12 @@ func validateConfig(config *SanshainConfig) error {
 	}
 
 	return nil
+}
+
+// isPlainFileName reports whether name names a file inside a directory: not
+// blank, not . or .., and without a / or \.
+func isPlainFileName(name string) bool {
+	return strings.TrimSpace(name) != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
 }
 
 // checkAnnotations checks the annotations list: every entry has the strings
@@ -429,7 +481,7 @@ func strictSetting(data []byte) bool {
 var (
 	knownTopFields        = []string{"sanshainUrl", "serviceName", "clientName", "compression", "bestEffort", "strict", "force", "insecure", "combine", "catalogInfo", "autoGa", "annotations", "provide", "provides", "requires"}
 	knownProvideFields    = []string{"file", "apiType", "retired", "openApiFile", "asyncApiFile", "protoFile", "combine"}
-	knownRequireFields    = []string{"serviceName", "apiType", "version", "outputDirectory", "endpoints", "format"}
+	knownRequireFields    = []string{"serviceName", "apiType", "version", "outputDirectory", "outputFile", "endpoints", "format"}
 	knownEndpointFields   = []string{"method", "path"}
 	knownAnnotationFields = []string{"scope", "name", "value"}
 )
