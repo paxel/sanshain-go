@@ -32,7 +32,8 @@ You can use `go generate` to trigger the download of API dependencies and subseq
     //go:generate oapi-codegen -package auth -o auth/client.gen.go auth/auth-service.yaml
     package api
     ```
-    One endpoint is saved as `auth-service.yaml`; two or more as `auth-service_bundle.yaml`. The
+    One endpoint is saved as `auth-service.yaml`; two or more as `auth-service_bundle.yaml`;
+    `outputFile: auth.yaml` on the entry names the file instead, whatever the endpoints. The
     ETag state file `.sanshain-cache.json` lands in the package directory, so add it to
     `.gitignore`.
 

@@ -384,6 +384,11 @@ zzz: 1
 			want: []string{"annotations[0].label"},
 		},
 		{
+			name: "outputFile on a requires entry is known",
+			yaml: "sanshainUrl: http://x\nrequires:\n  - serviceName: o\n    outputFile: api.yaml\n",
+			want: nil,
+		},
+		{
 			name: "format on a requires entry is known",
 			yaml: "sanshainUrl: http://x\nrequires:\n  - serviceName: o\n    apiType: asyncapi\n    format: openapi\n",
 			want: nil,
@@ -642,6 +647,10 @@ func TestRequiresHash_Invariants(t *testing.T) {
 			t.Errorf("%s must not change the hash", name)
 		}
 	}
+	named := "api.yaml"
+	if got := hashOf(RequireConfig{ServiceName: "orders", Version: "2.5.0", OutputFile: &named, Endpoints: orders.Endpoints}); got != base {
+		t.Error("outputFile must not change the hash")
+	}
 	split := []RequireConfig{
 		{ServiceName: "orders", Version: "2.5.0", Endpoints: orders.Endpoints[1:]},
 		{ServiceName: "orders", Version: "2.5.0", Endpoints: orders.Endpoints[:1]},
@@ -717,5 +726,98 @@ requires:
 	}
 	if unquoted == other {
 		t.Error("1.10 must not hash as 1.1")
+	}
+}
+
+// FileName is outputFile as written when set, else the computed name: the
+// service name for one endpoint, _bundle for more, .proto for proto.
+func TestRequireConfig_FileName(t *testing.T) {
+	named := "orders-api.yaml"
+	one := []EndpointConfig{{Method: "GET", Path: "/a"}}
+	two := []EndpointConfig{{Method: "GET", Path: "/a"}, {Method: "GET", Path: "/b"}}
+	cases := []struct {
+		req  RequireConfig
+		want string
+	}{
+		{RequireConfig{ServiceName: "orders", Endpoints: one}, "orders.yaml"},
+		{RequireConfig{ServiceName: "orders", Endpoints: two}, "orders_bundle.yaml"},
+		{RequireConfig{ServiceName: "orders", APIType: "grpc", Endpoints: one}, "orders.proto"},
+		{RequireConfig{ServiceName: "orders", APIType: "proto", Endpoints: two}, "orders_bundle.proto"},
+		{RequireConfig{ServiceName: "orders", OutputFile: &named, Endpoints: one}, "orders-api.yaml"},
+		{RequireConfig{ServiceName: "orders", APIType: "proto", OutputFile: &named, Endpoints: two}, "orders-api.yaml"},
+	}
+	for _, tc := range cases {
+		if got := tc.req.FileName(); got != tc.want {
+			t.Errorf("%+v: want %q, got %q", tc.req, tc.want, got)
+		}
+	}
+}
+
+// requiresEntry is a requires entry of service at 1.0.0 with the extra lines
+// (outputDirectory and outputFile) and the given number of GET endpoints.
+func requiresEntry(service, extra string, endpoints int) string {
+	entry := "  - serviceName: " + service + "\n    version: 1.0.0\n" + extra + "    endpoints:\n"
+	for i := range endpoints {
+		entry += "      - method: GET\n        path: /p" + strings.Repeat("x", i) + "\n"
+	}
+	return entry
+}
+
+// outputFile is read as written; a value that is not a plain file name is
+// refused by name when the file is read.
+func TestLoadConfig_OutputFile(t *testing.T) {
+	head := "sanshainUrl: http://localhost:8080\nserviceName: svc\nrequires:\n"
+	cfg, err := LoadConfig(writeConfig(t, head+requiresEntry("users", "    outputDirectory: gen\n    outputFile: users-api.yaml\n", 2)), io.Discard, false)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if got := cfg.Requires[0].FileName(); got != "users-api.yaml" {
+		t.Errorf("expected users-api.yaml, got %q", got)
+	}
+	cfg, err = LoadConfig(writeConfig(t, head+requiresEntry("users", "    outputDirectory: gen\n", 1)), io.Discard, false)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfg.Requires[0].OutputFile != nil {
+		t.Errorf("expected no outputFile, got %q", *cfg.Requires[0].OutputFile)
+	}
+
+	for _, value := range []string{"api/users.yaml", `api\users.yaml`, "/users.yaml", ".", "..", "", "  "} {
+		yaml := head + requiresEntry("users", "    outputDirectory: gen\n    outputFile: '"+value+"'\n", 1)
+		_, err := LoadConfig(writeConfig(t, yaml), io.Discard, false)
+		want := "requires[0] (users): outputFile '" + value + "' is not a plain file name"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: expected %q, got %v", value, want, err)
+		}
+	}
+}
+
+// Two entries that write the same file are refused, naming both, whether the
+// name comes from outputFile or is computed; the directories are compared
+// resolved.
+func TestLoadConfig_OutputFileCollision(t *testing.T) {
+	head := "sanshainUrl: http://localhost:8080\nserviceName: svc\nrequires:\n"
+	cases := []struct {
+		name  string
+		yaml  string
+		clash string
+	}{
+		{"both outputFile", requiresEntry("users", "    outputDirectory: gen\n    outputFile: api.yaml\n", 1) + requiresEntry("orders", "    outputDirectory: ./gen/\n    outputFile: api.yaml\n", 2), "api.yaml"},
+		{"outputFile against a computed name", requiresEntry("users", "    outputDirectory: gen\n", 1) + requiresEntry("orders", "    outputDirectory: gen\n    outputFile: users.yaml\n", 2), "users.yaml"},
+	}
+	for _, tc := range cases {
+		path := writeConfig(t, head+tc.yaml)
+		_, err := LoadConfig(path, io.Discard, false)
+		want := "requires[0] (users) and requires[1] (orders) both write " + filepath.Join(filepath.Dir(path), "gen", tc.clash)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: expected %q, got %v", tc.name, want, err)
+		}
+	}
+
+	distinct := requiresEntry("users", "    outputDirectory: gen\n    outputFile: users-a.yaml\n", 1) +
+		requiresEntry("users", "    outputDirectory: gen\n    outputFile: users-b.yaml\n", 1) +
+		requiresEntry("users", "    outputDirectory: gen\n", 1)
+	if _, err := LoadConfig(writeConfig(t, head+distinct), io.Discard, false); err != nil {
+		t.Errorf("distinct files must load, got %v", err)
 	}
 }

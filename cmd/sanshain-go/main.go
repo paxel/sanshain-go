@@ -18,7 +18,7 @@ import (
 
 // version is the client's own version. sanshain-go 2.x speaks the
 // Sanshain Service 2.x wire contract.
-const version = "2.8.0"
+const version = "2.9.0"
 
 func main() {
 	configPath := flag.String("config", "sanshain.yaml", "path to sanshain.yaml")
@@ -451,19 +451,22 @@ func requireEntry(client *api.SanshainClient, cfg *config.SanshainConfig, sc *ca
 	var result *api.RequireResult
 	var reqErr error
 	var cacheKey string
-	var fileName string
+	fileName := req.FileName()
+	outputPath := filepath.Join(req.OutputDirectory, filepath.Clean(fileName))
+	outputFile := ""
+	if req.OutputFile != nil {
+		outputFile = *req.OutputFile
+	}
 
 	if len(req.Endpoints) == 1 {
 		endpoint := req.Endpoints[0]
-		fileName = req.ServiceName + "." + getExtension(apiType)
-		cacheKey = cache.RequireKey(req.ServiceName, req.Version, endpoint.Method, endpoint.Path, req.Format, req.OutputDirectory)
-		cachedEtag := cachedEtag(sc, cacheKey, filepath.Join(req.OutputDirectory, fileName))
+		cacheKey = cache.RequireKey(req.ServiceName, req.Version, endpoint.Method, endpoint.Path, req.Format, req.OutputDirectory, outputFile)
+		cachedEtag := cachedEtag(sc, cacheKey, outputPath)
 
 		result, reqErr = client.RequireWithEtag(cfg.ServiceName, req.ServiceName, req.Version, endpoint.Path, endpoint.Method, false, apiType, cachedEtag, stream, req.Format, annotations)
 	} else {
-		fileName = req.ServiceName + "_bundle." + getExtension(apiType)
-		cacheKey = cache.RequireBundleKey(req.ServiceName, req.Version, req.Format, req.OutputDirectory)
-		cachedEtag := cachedEtag(sc, cacheKey, filepath.Join(req.OutputDirectory, fileName))
+		cacheKey = cache.RequireBundleKey(req.ServiceName, req.Version, req.Format, req.OutputDirectory, outputFile)
+		cachedEtag := cachedEtag(sc, cacheKey, outputPath)
 
 		payload := api.RequireBundlePayload{
 			ConsumerName: cfg.ServiceName,
@@ -500,7 +503,6 @@ func requireEntry(client *api.SanshainClient, cfg *config.SanshainConfig, sc *ca
 		return fmt.Errorf("failed to create output directory %s: %w", req.OutputDirectory, err)
 	}
 
-	outputPath := filepath.Join(req.OutputDirectory, filepath.Clean(fileName))
 	//nolint:gosec // G703: the path is the output directory of sanshain.yaml and a file name cleaned above
 	if err := os.WriteFile(outputPath, []byte(result.Content), 0600); err != nil {
 		return fmt.Errorf("failed to write output file %s: %w", outputPath, err)
@@ -536,13 +538,6 @@ func requireAPIType(apiType string) string {
 		return "proto"
 	}
 	return apiType
-}
-
-func getExtension(apiType string) string {
-	if apiType == "proto" {
-		return "proto"
-	}
-	return "yaml"
 }
 
 // configError is a strict failure: a strict configuration failure, or a
