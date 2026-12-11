@@ -32,6 +32,9 @@ func reportAfterConflict(client *api.SanshainClient, request api.CompatibilityRe
 	default:
 		printReport(&out, report, file)
 	}
+	for _, w := range client.TakeWarnings() {
+		fmt.Fprintf(&out, "⚠ %s\n", w)
+	}
 	return out.String()
 }
 

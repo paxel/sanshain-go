@@ -371,6 +371,8 @@ func provideFile(client *api.SanshainClient, cfg *config.SanshainConfig, filePat
 		return fmt.Errorf("unsupported apiType: %s", apiType)
 	}
 
+	// The provide's own warnings decide a strict build; the report's follow it.
+	warnings := client.TakeWarnings()
 	var conflict *api.ConflictError
 	report := ""
 	if errors.As(err, &conflict) && api.ReportsCompatibility(conflict.Rule) {
@@ -389,7 +391,7 @@ func provideFile(client *api.SanshainClient, cfg *config.SanshainConfig, filePat
 	if report != "" {
 		err = &reportedError{err: err, report: report}
 	}
-	if err := checkWarnings(cfg.Strict, client.TakeWarnings(), err); err != nil {
+	if err := checkWarnings(cfg.Strict, warnings, err); err != nil {
 		return err
 	}
 

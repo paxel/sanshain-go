@@ -288,3 +288,27 @@ func TestPrintReport_HeaderWithoutRuleOrImpact(t *testing.T) {
 		t.Errorf("unexpected %q", out.String())
 	}
 }
+
+// A warning sent with the report does not turn a softened refusal into a
+// strict failure; it is printed with the report.
+func TestProvide_ReportWarningDoesNotFailStrict(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/compatibility-report":
+			w.Header().Set("Sanshain-Warning", "report warning")
+			_, _ = w.Write([]byte(refusedReport))
+		default:
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":"breaks","rule":"breaking_without_major"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	cfgPath := writeProject(t, srv.URL, "strict: true\n"+oneOpenAPI)
+	stdout, stderr, code := runMain(t, nil, "--config", cfgPath, "--best-effort", "provide")
+	if code != 0 || !strings.Contains(stdout, "Warning: breaks") {
+		t.Errorf("expected the softened refusal and exit 0, got %d: %s", code, stdout)
+	}
+	if !strings.HasSuffix(stderr, "⚠ report warning\n") {
+		t.Errorf("expected the report's warning after the report, got %q", stderr)
+	}
+}
