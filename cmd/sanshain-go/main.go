@@ -115,7 +115,7 @@ func main() {
 	}
 
 	if err := soften(cfg.BestEffort, err); err != nil {
-		fmt.Printf("Error: %v\n", err)
+		printFailure("Error: ", err)
 		os.Exit(1)
 	}
 }
@@ -128,7 +128,7 @@ func soften(bestEffort bool, err error) error {
 	if err == nil || !bestEffort || errors.As(err, &cfgErr) {
 		return err
 	}
-	fmt.Printf("Warning: %v\n", err)
+	printFailure("Warning: ", err)
 	return nil
 }
 
@@ -372,10 +372,11 @@ func provideFile(client *api.SanshainClient, cfg *config.SanshainConfig, filePat
 	}
 
 	var conflict *api.ConflictError
+	report := ""
 	if errors.As(err, &conflict) && api.ReportsCompatibility(conflict.Rule) {
-		reportAfterConflict(client, api.CompatibilityRequest{
+		report = reportAfterConflict(client, api.CompatibilityRequest{
 			ProducerName: producerName, APIType: apiType, Content: content, Stability: stability,
-		}, compression)
+		}, filePath, compression)
 	}
 	if errors.As(err, &conflict) && conflict.ProposedVersion != "" {
 		versionHome := "info.version"
@@ -384,6 +385,9 @@ func provideFile(client *api.SanshainClient, cfg *config.SanshainConfig, filePat
 		}
 		err = fmt.Errorf("%s\n  Publish as %s — update %s in %s and re-run",
 			conflict.Message, conflict.ProposedVersion, versionHome, filePath)
+	}
+	if report != "" {
+		err = &reportedError{err: err, report: report}
 	}
 	if err := checkWarnings(cfg.Strict, client.TakeWarnings(), err); err != nil {
 		return err
@@ -589,7 +593,7 @@ func checkWarnings(strict bool, warnings []string, err error) error {
 		return err
 	}
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
+		printFailure("Error: ", err)
 	}
 	return &configError{"strict: Sanshain warned: " + warnings[0]}
 }

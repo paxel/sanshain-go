@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -16,18 +17,46 @@ func noReportWarning(client *api.SanshainClient) string {
 	return fmt.Sprintf("Sanshain %s has no compatibility report (needs 2.22.0)", client.BaseURL)
 }
 
-// reportAfterConflict prints the compatibility report of a provide that was
-// refused for what it breaks. The refusal stays the build's error: a report
-// that cannot be had is a warning line, never a failure of its own.
-func reportAfterConflict(client *api.SanshainClient, request api.CompatibilityRequest, compression bool) {
+// reportAfterConflict renders the compatibility report of a provide that was
+// refused for what it breaks. The refusal stays the build's error, and the
+// report follows its lines on stderr: a report that cannot be had is a warning
+// line there, never a failure of its own.
+func reportAfterConflict(client *api.SanshainClient, request api.CompatibilityRequest, file string, compression bool) string {
+	var out strings.Builder
 	report, err := client.CompatibilityReport(request, compression)
 	switch {
 	case errors.Is(err, api.ErrNoCompatibilityReport):
-		printWarning(noReportWarning(client))
+		fmt.Fprintf(&out, "⚠ %s\n", noReportWarning(client))
 	case err != nil:
-		printWarning(fmt.Sprintf("no compatibility report for %s: %v", request.ProducerName, err))
+		fmt.Fprintf(&out, "⚠ No compatibility report: %v\n", err)
 	default:
-		printReport(report)
+		printReport(&out, report, file)
+	}
+	return out.String()
+}
+
+// reportedError is a refused provide with the compatibility report that is
+// printed after its lines.
+type reportedError struct {
+	err    error
+	report string
+}
+
+func (e *reportedError) Error() string { return e.err.Error() }
+
+func (e *reportedError) Unwrap() error { return e.err }
+
+// printFailure prints a failed call after prefix ("Error: ", "Warning: "),
+// then the compatibility report it carries on stderr.
+func printFailure(prefix string, err error) {
+	writeFailure(os.Stdout, os.Stderr, prefix, err)
+}
+
+func writeFailure(stdout, stderr io.Writer, prefix string, err error) {
+	_, _ = fmt.Fprintf(stdout, "%s%v\n", prefix, err)
+	var reported *reportedError
+	if errors.As(err, &reported) {
+		_, _ = fmt.Fprint(stderr, reported.report)
 	}
 }
 
@@ -62,7 +91,7 @@ func handleCompatibility(client *api.SanshainClient, cfg *config.SanshainConfig,
 			if report == nil {
 				continue
 			}
-			printReport(report)
+			printReport(os.Stdout, report, f.path)
 			if !report.Accepted {
 				refused = append(refused, f.path)
 			}
@@ -97,9 +126,9 @@ func reportFile(client *api.SanshainClient, cfg *config.SanshainConfig, f specFi
 	}, cfg.Compression)
 }
 
-// printReport prints a report: what was compared, the explanation, each
-// break, then each proposal's text and its YAML as the service sent them.
-func printReport(r *api.CompatibilityReport) {
+// printReport writes the report of file: what was compared, the explanation,
+// each break, then each proposal's text and its YAML as the service sent them.
+func printReport(out io.Writer, r *api.CompatibilityReport, file string) {
 	verdict := "accepted"
 	if !r.Accepted {
 		verdict = "refused"
@@ -107,25 +136,25 @@ func printReport(r *api.CompatibilityReport) {
 			verdict += " (" + r.Rule + ")"
 		}
 	}
-	fmt.Printf("Compatibility of %s v%s (%s, %s): %s\n", r.ProducerName, r.Version, r.APIType, r.Stability, verdict)
+	_, _ = fmt.Fprintf(out, "Compatibility of %s %s (%s, %s) from %s: %s\n", r.ProducerName, r.Version, r.APIType, r.Stability, file, verdict)
 	if r.Baseline != nil {
-		line := fmt.Sprintf("  compared with v%s (%s)", r.Baseline.Version, r.Baseline.Stability)
+		line := fmt.Sprintf("Compared with %s (%s)", r.Baseline.Version, r.Baseline.Stability)
 		if r.Impact != "" {
 			line += ", impact " + r.Impact
 		}
-		fmt.Println(line)
+		_, _ = fmt.Fprintln(out, line)
 	}
 	if r.Explanation != "" {
-		fmt.Println(r.Explanation)
+		_, _ = fmt.Fprintln(out, r.Explanation)
 	}
 	for _, b := range r.Breaks {
-		fmt.Printf("  %s %s: %s\n", b.Kind, b.Location, b.Message)
+		_, _ = fmt.Fprintf(out, "  %s %s: %s\n", b.Kind, b.Location, b.Message)
 	}
 	for _, p := range r.Proposals {
-		fmt.Println(p.Text)
-		fmt.Print(p.YAML)
+		_, _ = fmt.Fprintln(out, p.Text)
+		_, _ = fmt.Fprint(out, p.YAML)
 		if !strings.HasSuffix(p.YAML, "\n") {
-			fmt.Println()
+			_, _ = fmt.Fprintln(out)
 		}
 	}
 }

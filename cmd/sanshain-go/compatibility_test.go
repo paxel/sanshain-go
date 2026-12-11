@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -68,33 +69,45 @@ func writeProject(t *testing.T, url, provide string) string {
 
 const oneOpenAPI = "provide:\n  file: openapi.yaml\n"
 
-// A provide refused for what it breaks prints the report and still fails with
-// the refusal.
+// A provide refused for what it breaks still fails with the refusal, and the
+// report follows on stderr.
 func TestProvide_RefusedForABreakPrintsTheReport(t *testing.T) {
 	srv, reports := reportServer(t,
 		`{"error":"version 1.1.0 breaks without a new major","proposed_version":"2.0.0","rule":"breaking_without_major"}`,
 		func(string) (int, string) { return http.StatusOK, refusedReport })
-	stdout, _, code := runMain(t, nil, "--config", writeProject(t, srv.URL, oneOpenAPI), "provide")
+	cfgPath := writeProject(t, srv.URL, oneOpenAPI)
+	stdout, stderr, code := runMain(t, nil, "--config", cfgPath, "provide")
 	if code != 1 {
 		t.Fatalf("expected the refused provide to fail, got %d: %s", code, stdout)
 	}
 	if reports.Load() != 1 {
 		t.Errorf("expected one report request, got %d", reports.Load())
 	}
-	for _, want := range []string{
-		"Compatibility of svc v1.1.0 (openapi, snapshot): refused (breaking_without_major)\n",
-		"  compared with v1.0.0 (ga), impact major\n",
-		"A field was removed, which needs a new major.\n",
-		"  response_field_removed GET /v1/orders 200: id is gone\n",
-		"Keep GET /v1/orders as the GA has it.\npaths:\n  /v2/orders:\n    get: {}\n",
-		"Error: version 1.1.0 breaks without a new major\n  Publish as 2.0.0",
-	} {
-		if !strings.Contains(stdout, want) {
-			t.Errorf("expected %q in %q", want, stdout)
-		}
+	want := "Compatibility of svc 1.1.0 (openapi, snapshot) from " + filepath.Join(filepath.Dir(cfgPath), "openapi.yaml") + ": refused (breaking_without_major)\n" +
+		"Compared with 1.0.0 (ga), impact major\n" +
+		"A field was removed, which needs a new major.\n" +
+		"  response_field_removed GET /v1/orders 200: id is gone\n" +
+		"Keep GET /v1/orders as the GA has it.\npaths:\n  /v2/orders:\n    get: {}\n"
+	if !strings.HasSuffix(stderr, want) {
+		t.Errorf("expected the report on stderr, got %q", stderr)
 	}
-	if strings.Index(stdout, "Compatibility of") > strings.Index(stdout, "Error:") {
-		t.Errorf("expected the report before the error, got %q", stdout)
+	if !strings.Contains(stdout, "Error: version 1.1.0 breaks without a new major\n  Publish as 2.0.0") || strings.Contains(stdout, "Compatibility of") {
+		t.Errorf("expected only the refusal on stdout, got %q", stdout)
+	}
+}
+
+// The report follows the error lines, under best effort the warning's.
+func TestWriteFailure_ReportFollowsTheError(t *testing.T) {
+	var out strings.Builder
+	err := &reportedError{err: errors.New("refused\n  Publish as 2.0.0"), report: "Compatibility of svc\n"}
+	writeFailure(&out, &out, "Warning: ", err)
+	if out.String() != "Warning: refused\n  Publish as 2.0.0\nCompatibility of svc\n" {
+		t.Errorf("unexpected %q", out.String())
+	}
+	out.Reset()
+	writeFailure(&out, &out, "Error: ", errors.New("plain"))
+	if out.String() != "Error: plain\n" {
+		t.Errorf("unexpected %q", out.String())
 	}
 }
 
@@ -114,22 +127,23 @@ func TestProvide_OtherRefusalsFetchNoReport(t *testing.T) {
 	}
 }
 
-// A report that cannot be had is one warning line; the refusal stays the error.
+// A report that cannot be had is one warning line on stderr; the refusal stays
+// the error.
 func TestProvide_ReportFailureIsAWarning(t *testing.T) {
 	conflict := `{"error":"version 1.0.0 is GA and immutable","proposed_version":"1.0.1","rule":"immutable_ga"}`
 	srv, _ := reportServer(t, conflict, func(string) (int, string) { return http.StatusNotFound, "" })
-	stdout, _, code := runMain(t, nil, "--config", writeProject(t, srv.URL, oneOpenAPI), "provide")
-	if code != 1 || !strings.Contains(stdout, "⚠ Sanshain "+srv.URL+" has no compatibility report (needs 2.22.0)\n") {
-		t.Errorf("expected the 404 line and exit 1, got %d: %s", code, stdout)
+	stdout, stderr, code := runMain(t, nil, "--config", writeProject(t, srv.URL, oneOpenAPI), "provide")
+	if code != 1 || !strings.HasSuffix(stderr, "⚠ Sanshain "+srv.URL+" has no compatibility report (needs 2.22.0)\n") {
+		t.Errorf("expected the 404 line and exit 1, got %d: %s", code, stderr)
 	}
 	if !strings.Contains(stdout, "Error: version 1.0.0 is GA and immutable\n  Publish as 1.0.1") {
 		t.Errorf("expected the refusal unchanged, got %s", stdout)
 	}
 
 	srv, _ = reportServer(t, conflict, func(string) (int, string) { return http.StatusInternalServerError, `{"error":"boom"}` })
-	stdout, _, code = runMain(t, nil, "--config", writeProject(t, srv.URL, oneOpenAPI), "provide")
-	if code != 1 || !strings.Contains(stdout, "⚠ no compatibility report for svc: compatibility report failed with status 500: boom\n") {
-		t.Errorf("expected the failed report as a warning, got %d: %s", code, stdout)
+	stdout, stderr, code = runMain(t, nil, "--config", writeProject(t, srv.URL, oneOpenAPI), "provide")
+	if code != 1 || !strings.HasSuffix(stderr, "⚠ No compatibility report: compatibility report failed with status 500: boom\n") {
+		t.Errorf("expected the failed report as a warning, got %d: %s", code, stderr)
 	}
 	if !strings.Contains(stdout, "Error: version 1.0.0 is GA and immutable\n  Publish as 1.0.1") {
 		t.Errorf("expected the refusal unchanged, got %s", stdout)
@@ -153,7 +167,7 @@ func TestCompatibility_ReportsEverySpecThenFails(t *testing.T) {
 	if code != 1 || reports.Load() != 2 {
 		t.Fatalf("expected exit 1 after two reports, got %d, %d: %s", code, reports.Load(), stdout)
 	}
-	if !strings.Contains(stdout, "Compatibility of svc v1.0.1 (asyncapi, snapshot): accepted\nNo GA to compare with.\n") {
+	if !strings.Contains(stdout, "Compatibility of svc 1.0.1 (asyncapi, snapshot) from "+filepath.Join(filepath.Dir(cfgPath), "asyncapi.yaml")+": accepted\nNo GA to compare with.\n") {
 		t.Errorf("expected the accepted spec reported, got %s", stdout)
 	}
 	if !strings.Contains(stdout, "Error: a provide would be refused for "+filepath.Join(filepath.Dir(cfgPath), "openapi.yaml")) {
@@ -248,13 +262,29 @@ func TestHandleCompatibility_InProcess(t *testing.T) {
 	if err := handleCompatibility(client, cfg, "snapshot"); err == nil {
 		t.Error("expected the refused spec to fail the command")
 	}
-	reportAfterConflict(client, api.CompatibilityRequest{ProducerName: "svc", Content: openapiDoc}, false)
+	if got := reportAfterConflict(client, api.CompatibilityRequest{ProducerName: "svc", Content: openapiDoc}, "openapi.yaml", false); !strings.HasPrefix(got, "Compatibility of svc 1.1.0 (openapi, snapshot) from openapi.yaml: refused (breaking_without_major)\nCompared with 1.0.0 (ga), impact major\n") {
+		t.Errorf("expected the rendered report, got %q", got)
+	}
 
 	missing := api.NewSanshainClient("http://127.0.0.1:1", "", false)
-	reportAfterConflict(missing, api.CompatibilityRequest{ProducerName: "svc"}, false)
+	if got := reportAfterConflict(missing, api.CompatibilityRequest{ProducerName: "svc"}, "openapi.yaml", false); !strings.HasPrefix(got, "⚠ No compatibility report: ") {
+		t.Errorf("expected the warning line, got %q", got)
+	}
 	cfg.Provide = &config.ProvideConfig{File: filepath.Join(t.TempDir(), "absent.yaml")}
 	cfg.Provides = nil
 	if err := handleCompatibility(client, cfg, "snapshot"); err == nil || !strings.Contains(err.Error(), "failed to read") {
 		t.Errorf("expected the unreadable file named, got %v", err)
+	}
+}
+
+// The header leaves out an absent rule and an absent impact.
+func TestPrintReport_HeaderWithoutRuleOrImpact(t *testing.T) {
+	var out strings.Builder
+	printReport(&out, &api.CompatibilityReport{
+		ProducerName: "svc", Version: "2.0.0", APIType: "proto", Stability: "ga",
+		Baseline: &api.CompatibilityBaseline{Version: "1.4.0", Stability: "ga"},
+	}, "api.proto")
+	if out.String() != "Compatibility of svc 2.0.0 (proto, ga) from api.proto: refused\nCompared with 1.4.0 (ga)\n" {
+		t.Errorf("unexpected %q", out.String())
 	}
 }
