@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Internal
 - Go toolchain 1.27.4 → 1.27.5, which builds the released binaries.
+- Workflow actions: paxel/gates v1.4.1 → v1.6.1 ([sango-1015](https://github.com/paxel/sanshain-go/issues/33)).
 
 ---
 
