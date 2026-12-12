@@ -212,10 +212,12 @@ func ResolveStream(trunkFlag bool, tagFlag, trunkEnv, tagEnv string) (Stream, st
 }
 
 // ConflictError is a 409 rejection by the server's version rules.
-// ProposedVersion carries the next free version to publish as instead.
+// ProposedVersion carries the next free version to publish as instead, Rule
+// the version rule that refused (Sanshain Service 2.22.0; empty before).
 type ConflictError struct {
 	Message         string
 	ProposedVersion string
+	Rule            string
 }
 
 func (e *ConflictError) Error() string {
@@ -229,6 +231,7 @@ func (e *ConflictError) Error() string {
 type errorBody struct {
 	Error           string `json:"error"`
 	ProposedVersion string `json:"proposed_version"`
+	Rule            string `json:"rule"`
 }
 
 func parseErrorBody(body string) errorBody {
@@ -617,7 +620,7 @@ func (c *SanshainClient) provideFailure(resp *http.Response, body string) error 
 	}
 	eb := parseErrorBody(body)
 	if resp.StatusCode == http.StatusConflict {
-		return &ConflictError{Message: eb.Error, ProposedVersion: eb.ProposedVersion}
+		return &ConflictError{Message: eb.Error, ProposedVersion: eb.ProposedVersion, Rule: eb.Rule}
 	}
 	// Releasing is a permission, not merely an authenticated act, and the
 	// remedy is a role grant — nothing the Producer can change in its own

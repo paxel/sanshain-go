@@ -90,6 +90,7 @@ func FuzzResponse(f *testing.F) {
 	f.Add([]byte("openapi: 3.0.3\ninfo:\n  version: 1.2.0\n"))
 	f.Add([]byte("v2.13.0-rc1"))
 	f.Add([]byte("1.9"))
+	f.Add([]byte(`{"accepted":false,"rule":"immutable_ga","baseline":null,"explanation":"e","breaks":[{"kind":"k","location":"l","message":"m"}],"proposals":[{"text":"t","yaml":"paths: {}\n"}]}`))
 	f.Add([]byte(""))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		body := string(data)
@@ -98,6 +99,9 @@ func FuzzResponse(f *testing.F) {
 		}
 		if resp, err := decodeProvideResponse(body); (resp == nil) == (err == nil) {
 			t.Fatalf("expected an answer or an error, got %v and %v", resp, err)
+		}
+		if report, err := decodeCompatibilityReport(body); (report == nil) == (err == nil) {
+			t.Fatalf("expected a report or an error, got %v and %v", report, err)
 		}
 		_ = annotationsFieldRefused(body)
 		_ = originFieldRefused(body)

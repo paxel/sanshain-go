@@ -18,7 +18,7 @@ import (
 
 // version is the client's own version. sanshain-go 2.x speaks the
 // Sanshain Service 2.x wire contract.
-const version = "2.9.0"
+const version = "2.10.0"
 
 func main() {
 	configPath := flag.String("config", "sanshain.yaml", "path to sanshain.yaml")
@@ -105,6 +105,9 @@ func main() {
 		err = handleCatalog(client, cfg, stream, annotations)
 	case "upgrade":
 		err = handleUpgrade(client, cfg, *configPath)
+	case "compatibility":
+		stability := resolveStability(gaFlag(*ga), os.Getenv("SANSHAIN_GA"), cfg.AutoGa, streamDeclared(stream, neither))
+		err = handleCompatibility(client, cfg, stability)
 	default:
 		fmt.Printf("Unknown command: %s\n", command)
 		usage()
@@ -112,7 +115,7 @@ func main() {
 	}
 
 	if err := soften(cfg.BestEffort, err); err != nil {
-		fmt.Printf("Error: %v\n", err)
+		printFailure("Error: ", err)
 		os.Exit(1)
 	}
 }
@@ -125,7 +128,7 @@ func soften(bestEffort bool, err error) error {
 	if err == nil || !bestEffort || errors.As(err, &cfgErr) {
 		return err
 	}
-	fmt.Printf("Warning: %v\n", err)
+	printFailure("Warning: ", err)
 	return nil
 }
 
@@ -220,6 +223,7 @@ func usage() {
 	fmt.Println("  require   Download version-pinned specs from Sanshain")
 	fmt.Println("  catalog   Push the catalogInfo file (Backstage catalog-info.yaml); needs Sanshain Service 2.4.0+")
 	fmt.Println("  upgrade   Move the pinned versions in sanshain.yaml to the newest compatible ones; never commits; needs Sanshain Service 2.20.0+")
+	fmt.Println("  compatibility  Print what each spec breaks, without providing; exits 1 when one would be refused; needs Sanshain Service 2.22.0+")
 	fmt.Println("Flags:")
 	flag.PrintDefaults()
 }
@@ -233,10 +237,7 @@ func handleProvide(client *api.SanshainClient, cfg *config.SanshainConfig, stabi
 		return nil
 	}
 
-	provides := cfg.Provides
-	if cfg.Provide != nil {
-		provides = append([]config.ProvideConfig{*cfg.Provide}, provides...)
-	}
+	provides := provideEntries(cfg)
 
 	if len(provides) == 0 {
 		if cfg.Strict {
@@ -260,26 +261,7 @@ func handleProvide(client *api.SanshainClient, cfg *config.SanshainConfig, stabi
 			}
 			continue
 		}
-		type fileInfo struct {
-			path    string
-			apiType string
-		}
-		var files []fileInfo
-		if p.File != "" {
-			files = append(files, fileInfo{p.File, p.APIType})
-		}
-		// Backward compatibility
-		if p.OpenAPIFile != "" {
-			files = append(files, fileInfo{p.OpenAPIFile, "openapi"})
-		}
-		if p.AsyncAPIFile != "" {
-			files = append(files, fileInfo{p.AsyncAPIFile, "asyncapi"})
-		}
-		if p.ProtoFile != "" {
-			files = append(files, fileInfo{p.ProtoFile, "proto"})
-		}
-
-		for _, f := range files {
+		for _, f := range specFiles(p) {
 			provided = true
 			err := provideFile(client, cfg, f.path, f.apiType, stability, stream, origin, annotations)
 			failed = failed || err != nil
@@ -298,6 +280,41 @@ func handleProvide(client *api.SanshainClient, cfg *config.SanshainConfig, stabi
 		fmt.Println("Successfully provided spec(s).")
 	}
 	return nil
+}
+
+// provideEntries lists the provide entries of sanshain.yaml: the single
+// provide first, then the list.
+func provideEntries(cfg *config.SanshainConfig) []config.ProvideConfig {
+	provides := cfg.Provides
+	if cfg.Provide != nil {
+		provides = append([]config.ProvideConfig{*cfg.Provide}, provides...)
+	}
+	return provides
+}
+
+// specFile is one specification file of a provide entry and its apiType.
+type specFile struct {
+	path    string
+	apiType string
+}
+
+// specFiles lists the files of a provide entry: file with its apiType, then
+// the older openapiFile, asyncapiFile and protoFile.
+func specFiles(p config.ProvideConfig) []specFile {
+	var files []specFile
+	if p.File != "" {
+		files = append(files, specFile{p.File, p.APIType})
+	}
+	if p.OpenAPIFile != "" {
+		files = append(files, specFile{p.OpenAPIFile, "openapi"})
+	}
+	if p.AsyncAPIFile != "" {
+		files = append(files, specFile{p.AsyncAPIFile, "asyncapi"})
+	}
+	if p.ProtoFile != "" {
+		files = append(files, specFile{p.ProtoFile, "proto"})
+	}
+	return files
 }
 
 func provideFile(client *api.SanshainClient, cfg *config.SanshainConfig, filePath, apiType, stability string, stream api.Stream, origin api.Origin, annotations []api.Annotation) error {
@@ -354,7 +371,15 @@ func provideFile(client *api.SanshainClient, cfg *config.SanshainConfig, filePat
 		return fmt.Errorf("unsupported apiType: %s", apiType)
 	}
 
+	// The provide's own warnings decide a strict build; the report's follow it.
+	warnings := client.TakeWarnings()
 	var conflict *api.ConflictError
+	report := ""
+	if errors.As(err, &conflict) && api.ReportsCompatibility(conflict.Rule) {
+		report = reportAfterConflict(client, api.CompatibilityRequest{
+			ProducerName: producerName, APIType: apiType, Content: content, Stability: stability,
+		}, filePath, compression)
+	}
 	if errors.As(err, &conflict) && conflict.ProposedVersion != "" {
 		versionHome := "info.version"
 		if apiType == "proto" || apiType == "grpc" {
@@ -363,7 +388,10 @@ func provideFile(client *api.SanshainClient, cfg *config.SanshainConfig, filePat
 		err = fmt.Errorf("%s\n  Publish as %s — update %s in %s and re-run",
 			conflict.Message, conflict.ProposedVersion, versionHome, filePath)
 	}
-	if err := checkWarnings(cfg.Strict, client.TakeWarnings(), err); err != nil {
+	if report != "" {
+		err = &reportedError{err: err, report: report}
+	}
+	if err := checkWarnings(cfg.Strict, warnings, err); err != nil {
 		return err
 	}
 
@@ -567,7 +595,7 @@ func checkWarnings(strict bool, warnings []string, err error) error {
 		return err
 	}
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
+		printFailure("Error: ", err)
 	}
 	return &configError{"strict: Sanshain warned: " + warnings[0]}
 }

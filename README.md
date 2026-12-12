@@ -50,6 +50,7 @@ sanshain-go provide          # snapshot (the default)
 sanshain-go --ga provide     # immutable GA, from the release pipeline
 sanshain-go require          # writes internal/api/auth/auth-service.yaml
 sanshain-go upgrade          # moves the pins in sanshain.yaml; review the diff, commit it
+sanshain-go compatibility    # prints what each spec breaks, without providing it
 ```
 
 ## License
